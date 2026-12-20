@@ -2,22 +2,29 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
 
-Item {
+Panel {
     id: root
+    moduleName: "gdrive-backup"
+    ipcTarget: "gdrive-backup"
+    manageIpc: false
 
-    property var widgetConfig: ({})
-    property color barForeground: "#cdd6f4"
-    property color surfaceBackground: "#1e1e2e"
-    property color surfaceBorder: "#45475a"
-    property color mutedForeground: "#a6adc8"
-    property color accentColor: "#89b4fa"
-    property color okColor: "#a6e3a1"
-    property color warnColor: "#f9e2af"
-    property color errorColor: "#f38ba8"
+    readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+    readonly property color mutedForeground: Qt.darker(foreground, 1.5)
+    readonly property color surfaceBackground: Commons.Color.background
+    readonly property color surfaceBorder: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.18)
+    readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+    readonly property color okColor: "#a6e3a1"
+    readonly property color warnColor: "#f9e2af"
+    readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-    property int refreshIntervalSec: (widgetConfig && widgetConfig.refreshIntervalSec) ? widgetConfig.refreshIntervalSec : 60
-    property string terminalCmd: (widgetConfig && widgetConfig.terminal) ? widgetConfig.terminal : "xdg-terminal-exec"
+    readonly property int refreshIntervalSec: Math.max(5, Number(setting("refreshIntervalSec", 60)))
+    readonly property string terminalCmd: String(setting("terminal", "xdg-terminal-exec"))
+    readonly property string backupCmd: "omarchy-gdrive-backup"
+    readonly property real iconPixelSize: (Style.bar && Style.bar.iconSize > 0) ? Style.bar.iconSize : 14
 
     property var statusData: ({
         state: "unconfigured",
@@ -41,12 +48,6 @@ Item {
         dryRun: false
     })
 
-    property bool popupOpen: false
-    property string backupCmd: "omarchy-gdrive-backup"
-
-    width: pillRow.implicitWidth + 12
-    height: parent ? parent.height : 28
-
     function formatAge(hours) {
         if (hours === null || hours === undefined) return "—";
         if (hours < 1) return Math.max(1, Math.round(hours * 60)) + "m";
@@ -64,20 +65,12 @@ Item {
 
     function indicatorColor() {
         var s = statusData.state;
-        if (s === "running") return accentColor;
-        if (s === "error") return errorColor;
+        if (s === "running") return foreground;
+        if (s === "error") return urgent;
         if (!statusData.configured) return warnColor;
         if (statusData.stale) return warnColor;
         if (s === "ok") return okColor;
-        return barForeground;
-    }
-
-    function indicatorLabel() {
-        var s = statusData.state;
-        if (s === "running") return "…";
-        if (s === "error") return "!";
-        if (!statusData.configured) return "?";
-        return formatAge(statusData.hoursSinceSuccess);
+        return mutedForeground;
     }
 
     function statusHeadline() {
@@ -98,10 +91,11 @@ Item {
     }
 
     function runInTerminal(subcmd) {
-        popupOpen = false;
-        termProc.command = [terminalCmd, "bash", "-lc", backupCmd + " " + subcmd + "; echo; read -r -p 'Press Enter to close...' _"];
-        termProc.running = false;
-        termProc.running = true;
+        root.close();
+        Quickshell.execDetached([
+            terminalCmd, "bash", "-lc",
+            backupCmd + " " + subcmd + "; echo; read -r -p 'Press Enter to close...' _"
+        ]);
     }
 
     function refreshStatus() {
@@ -109,6 +103,24 @@ Item {
             statusProc.running = true;
         }
     }
+
+    function togglePanel() {
+        if (root.opened) root.close();
+        else {
+            root.refreshStatus();
+            root.open();
+        }
+    }
+
+    onOpenedChanged: {
+        if (opened) {
+            refreshStatus();
+            Qt.callLater(function() { keyCatcher.forceActiveFocus(); });
+        }
+    }
+
+    implicitWidth: button.implicitWidth
+    implicitHeight: button.implicitHeight
 
     Process {
         id: statusProc
@@ -131,13 +143,8 @@ Item {
         onExited: root.refreshStatus()
     }
 
-    Process {
-        id: termProc
-        onExited: root.refreshStatus()
-    }
-
     Timer {
-        interval: Math.max(5, root.refreshIntervalSec) * 1000
+        interval: root.refreshIntervalSec * 1000
         running: true
         repeat: true
         triggeredOnStart: true
@@ -151,69 +158,64 @@ Item {
         onTriggered: root.refreshStatus()
     }
 
-    MouseArea {
-        anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
-        hoverEnabled: true
-        onClicked: {
-            root.refreshStatus();
-            root.popupOpen = !root.popupOpen;
-        }
-    }
+    Component.onCompleted: refreshStatus()
 
-    Row {
-        id: pillRow
-        anchors.centerIn: parent
-        spacing: 5
+    BarIconButton {
+        id: button
+        anchors.fill: parent
+        bar: root.bar
+        iconComponent: Component { Item {} }
 
         Text {
+            x: (button.width - width) / 2
+            y: (button.height - height) / 2
             text: "󰅟"
             color: root.indicatorColor()
-            font.pixelSize: 14
-            anchors.verticalCenter: parent.verticalCenter
+            font.family: root.fontFamily
+            font.pixelSize: root.iconPixelSize
+            verticalAlignment: Text.AlignVCenter
+            horizontalAlignment: Text.AlignHCenter
         }
 
-        Text {
-            text: root.indicatorLabel()
-            color: root.barForeground
-            font.pixelSize: 12
-            font.family: "monospace"
-            anchors.verticalCenter: parent.verticalCenter
+        onPressed: function(buttonCode) {
+            if (buttonCode === Qt.RightButton) root.runInTerminal("log");
+            else root.togglePanel();
         }
     }
 
-    PopupWindow {
-        id: popup
-        visible: root.popupOpen
-        anchor.item: root
-        anchor.edges: Edges.Bottom
-        anchor.gravity: Edges.Bottom
-        color: "transparent"
-        implicitWidth: 320
-        implicitHeight: card.implicitHeight
+    KeyboardPanel {
+        id: panel
+        anchorItem: button
+        owner: root
+        bar: root.bar
+        open: root.opened
+        focusTarget: keyCatcher
+        contentWidth: panel.fittedContentWidth(Style.space(320))
+        contentHeight: panel.fittedContentHeight(contentCol.implicitHeight + Style.space(28), Style.space(420))
 
-        Rectangle {
-            id: card
-            width: 320
-            implicitHeight: contentCol.implicitHeight + 28
-            radius: 10
-            color: root.surfaceBackground
-            border.color: root.surfaceBorder
-            border.width: 1
+        PanelKeyCatcher {
+            id: keyCatcher
+            anchors.fill: parent
+            onCloseRequested: root.close()
+            onTabRequested: function(direction) { root.switchPanel(direction); }
+            onTextKey: function(t) {
+                if (t.toLowerCase() === "r") root.refreshStatus();
+            }
 
             ColumnLayout {
                 id: contentCol
                 anchors.fill: parent
-                anchors.margins: 14
-                spacing: 10
+                anchors.margins: Style.space(14)
+                spacing: Style.space(10)
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: Style.space(8)
 
                     Text {
                         text: "󰅟"
                         color: root.indicatorColor()
+                        font.family: root.fontFamily
                         font.pixelSize: 18
                     }
 
@@ -222,32 +224,16 @@ Item {
                         spacing: 1
                         Text {
                             text: "Google Drive Backup"
-                            color: root.barForeground
+                            color: root.foreground
+                            font.family: root.fontFamily
                             font.pixelSize: 14
                             font.bold: true
                         }
                         Text {
                             text: root.statusHeadline()
                             color: root.indicatorColor()
+                            font.family: root.fontFamily
                             font.pixelSize: 11
-                        }
-                    }
-
-                    Rectangle {
-                        width: 24
-                        height: 24
-                        radius: 6
-                        color: "transparent"
-                        Text {
-                            anchors.centerIn: parent
-                            text: "✕"
-                            color: root.mutedForeground
-                            font.pixelSize: 12
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.popupOpen = false
                         }
                     }
                 }
@@ -264,37 +250,40 @@ Item {
                     rowSpacing: 4
                     columnSpacing: 12
 
-                    Text { text: "Last backup"; color: root.mutedForeground; font.pixelSize: 11 }
+                    Text { text: "Last backup"; color: root.mutedForeground; font.family: root.fontFamily; font.pixelSize: 11 }
                     Text {
                         text: root.statusData.lastSuccess ? (root.formatAge(root.statusData.hoursSinceSuccess) + " ago") : "Never"
-                        color: root.barForeground
+                        color: root.foreground
+                        font.family: root.fontFamily
                         font.pixelSize: 11
                         Layout.alignment: Qt.AlignRight
                     }
 
-                    Text { text: "Snapshot"; color: root.mutedForeground; font.pixelSize: 11 }
+                    Text { text: "Snapshot"; color: root.mutedForeground; font.family: root.fontFamily; font.pixelSize: 11 }
                     Text {
                         text: root.statusData.snapshotId ? root.statusData.snapshotId : "—"
-                        color: root.barForeground
-                        font.pixelSize: 11
+                        color: root.foreground
                         font.family: "monospace"
+                        font.pixelSize: 11
                         Layout.alignment: Qt.AlignRight
                     }
 
-                    Text { text: "Changed / Added"; color: root.mutedForeground; font.pixelSize: 11 }
+                    Text { text: "Changed / Added"; color: root.mutedForeground; font.family: root.fontFamily; font.pixelSize: 11 }
                     Text {
                         text: (root.statusData.filesChanged !== null && root.statusData.filesChanged !== undefined)
                               ? (root.statusData.filesChanged + " files · " + root.formatBytes(root.statusData.bytesAdded))
                               : "—"
-                        color: root.barForeground
+                        color: root.foreground
+                        font.family: root.fontFamily
                         font.pixelSize: 11
                         Layout.alignment: Qt.AlignRight
                     }
 
-                    Text { text: "Target"; color: root.mutedForeground; font.pixelSize: 11 }
+                    Text { text: "Target"; color: root.mutedForeground; font.family: root.fontFamily; font.pixelSize: 11 }
                     Text {
                         text: root.statusData.repository || "—"
-                        color: root.barForeground
+                        color: root.foreground
+                        font.family: root.fontFamily
                         font.pixelSize: 11
                         elide: Text.ElideMiddle
                         Layout.fillWidth: true
@@ -307,8 +296,8 @@ Item {
                     Layout.fillWidth: true
                     implicitHeight: errText.implicitHeight + 12
                     radius: 6
-                    color: "#33f38ba8"
-                    border.color: root.errorColor
+                    color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.16)
+                    border.color: root.urgent
                     border.width: 1
 
                     Text {
@@ -316,7 +305,8 @@ Item {
                         anchors.fill: parent
                         anchors.margins: 6
                         text: root.statusData.lastError || ""
-                        color: root.errorColor
+                        color: root.urgent
+                        font.family: root.fontFamily
                         font.pixelSize: 10
                         wrapMode: Text.Wrap
                     }
@@ -331,12 +321,13 @@ Item {
                         Layout.fillWidth: true
                         height: 30
                         radius: 6
-                        color: root.accentColor
+                        color: root.foreground
                         opacity: root.statusData.state === "running" ? 0.5 : 1.0
                         Text {
                             anchors.centerIn: parent
                             text: root.statusData.state === "running" ? "Running…" : "Back up now"
-                            color: "#11111b"
+                            color: root.surfaceBackground
+                            font.family: root.fontFamily
                             font.pixelSize: 12
                             font.bold: true
                         }
@@ -358,7 +349,8 @@ Item {
                         Text {
                             anchors.centerIn: parent
                             text: "Dry run"
-                            color: root.barForeground
+                            color: root.foreground
+                            font.family: root.fontFamily
                             font.pixelSize: 12
                         }
                         MouseArea {
@@ -384,7 +376,8 @@ Item {
                         Text {
                             anchors.centerIn: parent
                             text: "View log"
-                            color: root.barForeground
+                            color: root.foreground
+                            font.family: root.fontFamily
                             font.pixelSize: 11
                         }
                         MouseArea {
@@ -404,7 +397,8 @@ Item {
                         Text {
                             anchors.centerIn: parent
                             text: root.statusData.configured ? "Snapshots" : "Run setup"
-                            color: root.statusData.configured ? root.barForeground : root.warnColor
+                            color: root.statusData.configured ? root.foreground : root.warnColor
+                            font.family: root.fontFamily
                             font.pixelSize: 11
                             font.bold: !root.statusData.configured
                         }
