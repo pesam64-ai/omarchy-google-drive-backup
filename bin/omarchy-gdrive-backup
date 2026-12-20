@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="omarchy-gdrive-backup"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${APP_NAME}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/${APP_NAME}"
+CONFIG_FILE="${CONFIG_DIR}/config.env"
+STATUS_FILE="${STATE_DIR}/status.json"
+LOG_FILE="${STATE_DIR}/backup.log"
+LOCK_FILE="${XDG_RUNTIME_DIR:-$STATE_DIR}/${APP_NAME}.lock"
+PACKAGES_FILE="${STATE_DIR}/packages.txt"
+AUR_PACKAGES_FILE="${STATE_DIR}/packages-aur.txt"
+
+# Defaults (overridden by config.env)
+RCLONE_REMOTE="gdrive"
+RCLONE_PATH="omarchy-backup"
+RESTIC_REPOSITORY=""
+RESTIC_PASSWORD_FILE="${CONFIG_DIR}/password"
+BACKUP_ROOT="${HOME}"
+EXCLUDES_FILE="${CONFIG_DIR}/excludes.txt"
+KEEP_DAILY=7
+KEEP_WEEKLY=4
+KEEP_MONTHLY=6
+STALE_HOURS=48
+EXPORT_PACKAGES=true
+NOTIFY_ON_SUCCESS=false
+NOTIFY_ON_ERROR=true
+
+mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
+
+if [[ -f "${CONFIG_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${CONFIG_FILE}"
+fi
+
+if [[ -z "${RESTIC_REPOSITORY}" ]]; then
+  RESTIC_REPOSITORY="rclone:${RCLONE_REMOTE}:${RCLONE_PATH}"
+fi
+
+export RESTIC_REPOSITORY
+export RESTIC_PASSWORD_FILE
+
+log() {
+  local ts
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  printf '[%s] %s\n' "${ts}" "$*" | tee -a "${LOG_FILE}"
+}
+
+notify() {
+  local urgency="$1"
+  local title="$2"
+  local body="$3"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Omarchy Backup" -u "${urgency}" "${title}" "${body}" >/dev/null 2>&1 || true
+  fi
+}
+
+have_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+remote_configured() {
+  have_cmd rclone && rclone listremotes 2>/dev/null | grep -Fxq "${RCLONE_REMOTE}:"
+}
+
+password_configured() {
+  [[ -s "${RESTIC_PASSWORD_FILE}" ]]
+}
+
+check_deps() {
+  local missing=()
+  have_cmd restic || missing+=("restic")
+  have_cmd rclone || missing+=("rclone")
+  if (( ${#missing[@]} > 0 )); then
+    log "ERROR: Missing required packages: ${missing[*]}"
+    echo "Install them with: sudo pacman -S ${missing[*]}" >&2
+    return 1
+  fi
+  return 0
+}
+
+write_status() {
+  python3 - "$STATUS_FILE" "$@" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+args = sys.argv[2:]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+
+i = 0
+while i < len(args):
+    k, v = args[i], args[i + 1]
+    i += 2
+    if v == "__NULL__":
+        data[k] = None
+    elif v == "__TRUE__":
+        data[k] = True
+    elif v == "__FALSE__":
+        data[k] = False
+    elif k in ("lastDurationSec", "filesNew", "filesChanged", "bytesAdded"):
+        try:
+            data[k] = int(v)
+        except ValueError:
+            data[k] = v
+    else:
+        data[k] = v
+
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+PY
+}
+
+emit_status_json() {
+  local has_restic=false has_rclone=false has_remote=false has_pw=false
+  have_cmd restic && has_restic=true
+  have_cmd rclone && has_rclone=true
+  remote_configured && has_remote=true
+  password_configured && has_pw=true
+
+  python3 - "$STATUS_FILE" "$has_restic" "$has_rclone" "$has_remote" "$has_pw" "$RESTIC_REPOSITORY" "$STALE_HOURS" "$BACKUP_ROOT" <<'PY'
+import json, os, sys
+from datetime import datetime, timezone
+
+path, has_restic, has_rclone, has_remote, has_pw, repo, stale_hours, root = sys.argv[1:9]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+
+deps_ok = (has_restic == "true" and has_rclone == "true")
+configured = (deps_ok and has_remote == "true" and has_pw == "true")
+
+hours_since = None
+last_success = data.get("lastSuccess")
+if last_success:
+    try:
+        dt = datetime.fromisoformat(last_success.replace("Z", "+00:00"))
+        hours_since = round((datetime.now(timezone.utc) - dt).total_seconds() / 3600.0, 2)
+    except Exception:
+        hours_since = None
+
+stale = (hours_since is not None and hours_since > float(stale_hours))
+
+out = {
+    "state": data.get("state", "unconfigured" if not configured else "idle"),
+    "configured": configured,
+    "hasRestic": has_restic == "true",
+    "hasRclone": has_rclone == "true",
+    "hasRemote": has_remote == "true",
+    "hasPassword": has_pw == "true",
+    "repository": repo,
+    "backupRoot": root,
+    "staleHours": int(stale_hours),
+    "stale": stale,
+    "hoursSinceSuccess": hours_since,
+    "lastRun": data.get("lastRun"),
+    "lastSuccess": last_success,
+    "lastDurationSec": data.get("lastDurationSec"),
+    "lastError": data.get("lastError"),
+    "snapshotId": data.get("snapshotId"),
+    "filesNew": data.get("filesNew"),
+    "filesChanged": data.get("filesChanged"),
+    "bytesAdded": data.get("bytesAdded"),
+    "dryRun": data.get("dryRun", False),
+}
+print(json.dumps(out, indent=2))
+PY
+}
+
+export_package_lists() {
+  if [[ "${EXPORT_PACKAGES}" != "true" ]]; then
+    return 0
+  fi
+  if have_cmd pacman; then
+    pacman -Qqen > "${PACKAGES_FILE}" 2>/dev/null || true
+    pacman -Qqem > "${AUR_PACKAGES_FILE}" 2>/dev/null || true
+    log "Exported package lists to ${STATE_DIR}/packages*.txt"
+  fi
+}
+
+cmd_init() {
+  check_deps
+  if ! remote_configured; then
+    echo "rclone remote '${RCLONE_REMOTE}:' not found. Run '${APP_NAME} setup' or 'rclone config'." >&2
+    exit 1
+  fi
+  if ! password_configured; then
+    echo "Password file missing at ${RESTIC_PASSWORD_FILE}. Run '${APP_NAME} setup' first." >&2
+    exit 1
+  fi
+  log "Initializing restic repository at ${RESTIC_REPOSITORY}..."
+  if restic cat config >/dev/null 2>&1; then
+    log "Repository is already initialized."
+  else
+    restic init
+    log "Repository initialized."
+  fi
+  write_status state idle lastError __NULL__
+}
+
+cmd_backup() {
+  local dry_run=false
+  if [[ "${1:-}" == "--dry-run" ]]; then
+    dry_run=true
+  fi
+
+  check_deps
+  if ! remote_configured; then
+    write_status state error lastError "rclone remote '${RCLONE_REMOTE}:' is not configured"
+    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "rclone remote '${RCLONE_REMOTE}:' is not configured."
+    exit 1
+  fi
+  if ! password_configured; then
+    write_status state error lastError "Password file missing at ${RESTIC_PASSWORD_FILE}"
+    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "Missing restic password file."
+    exit 1
+  fi
+
+  exec 9>"${LOCK_FILE}"
+  if ! flock -n 9; then
+    log "Another backup is already running."
+    exit 0
+  fi
+
+  local start_ts start_iso
+  start_ts="$(date +%s)"
+  start_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  write_status state running lastRun "${start_iso}" lastError __NULL__ dryRun "$([[ "$dry_run" == true ]] && echo __TRUE__ || echo __FALSE__)"
+
+  log "Starting backup (dry_run=${dry_run}) of ${BACKUP_ROOT} -> ${RESTIC_REPOSITORY}"
+  export_package_lists
+
+  local restic_args=(backup "${BACKUP_ROOT}" --json --one-file-system)
+  if [[ -f "${EXCLUDES_FILE}" ]]; then
+    restic_args+=(--exclude-file "${EXCLUDES_FILE}")
+  fi
+  if [[ "${dry_run}" == "true" ]]; then
+    restic_args+=(--dry-run)
+  fi
+
+  local json_out err_log summary_line rc=0
+  err_log="$(mktemp)"
+  json_out="$(restic "${restic_args[@]}" 2>"${err_log}")" || rc=$?
+
+  local end_ts duration
+  end_ts="$(date +%s)"
+  duration=$(( end_ts - start_ts ))
+
+  if (( rc != 0 )); then
+    local err_msg
+    err_msg="$(tail -n 5 "${err_log}" | tr '\n' ' ' | sed 's/  */ /g')"
+    rm -f "${err_log}"
+    log "ERROR: Backup failed (exit ${rc}): ${err_msg}"
+    write_status state error lastDurationSec "${duration}" lastError "${err_msg:-restic exited with code ${rc}}"
+    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "${err_msg:-restic exited with code ${rc}}"
+    exit "${rc}"
+  fi
+  rm -f "${err_log}"
+
+  summary_line="$(printf '%s\n' "${json_out}" | grep '"message_type":"summary"' | tail -n 1 || true)"
+  if [[ -n "${summary_line}" ]]; then
+    local snap_id files_new files_changed bytes_added
+    read -r snap_id files_new files_changed bytes_added < <(python3 -c '
+import json, sys
+s = json.loads(sys.stdin.read())
+print(s.get("snapshot_id") or "", s.get("files_new", 0), s.get("files_changed", 0), s.get("data_added", 0))
+' <<< "${summary_line}")
+    snap_short="${snap_id:0:8}"
+    if [[ "${dry_run}" == "true" ]]; then
+      log "Dry run complete in ${duration}s (new=${files_new}, changed=${files_changed}, bytes_added=${bytes_added})"
+      write_status state ok lastDurationSec "${duration}" filesNew "${files_new}" filesChanged "${files_changed}" bytesAdded "${bytes_added}" dryRun __TRUE__
+    else
+      local success_iso
+      success_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      log "Backup complete in ${duration}s (snapshot=${snap_short}, new=${files_new}, changed=${files_changed}, bytes_added=${bytes_added})"
+      write_status state ok lastSuccess "${success_iso}" lastDurationSec "${duration}" snapshotId "${snap_short}" filesNew "${files_new}" filesChanged "${files_changed}" bytesAdded "${bytes_added}" dryRun __FALSE__ lastError __NULL__
+      [[ "${NOTIFY_ON_SUCCESS}" == "true" ]] && notify normal "Backup complete" "Snapshot ${snap_short} finished in ${duration}s."
+    fi
+  else
+    log "Backup finished in ${duration}s."
+    write_status state ok lastDurationSec "${duration}" lastError __NULL__
+  fi
+}
+
+cmd_prune() {
+  check_deps
+  log "Pruning old snapshots (daily=${KEEP_DAILY}, weekly=${KEEP_WEEKLY}, monthly=${KEEP_MONTHLY})..."
+  restic forget --keep-daily "${KEEP_DAILY}" --keep-weekly "${KEEP_WEEKLY}" --keep-monthly "${KEEP_MONTHLY}" --prune 2>&1 | tee -a "${LOG_FILE}"
+  log "Prune complete."
+}
+
+cmd_snapshots() {
+  check_deps
+  restic snapshots --latest 20
+}
+
+cmd_restore() {
+  check_deps
+  if (( $# < 2 )); then
+    echo "Usage: ${APP_NAME} restore <snapshot-id|latest> <target-dir> [include-path...]" >&2
+    exit 1
+  fi
+  local snap="$1"
+  local target="$2"
+  shift 2
+  mkdir -p "${target}"
+  local args=(restore "${snap}" --target "${target}")
+  for p in "$@"; do
+    args+=(--include "${p}")
+  done
+  restic "${args[@]}"
+}
+
+cmd_status() {
+  if [[ "${1:-}" == "--json" ]]; then
+    emit_status_json
+    return 0
+  fi
+  local status_json
+  status_json="$(emit_status_json)"
+  python3 - "$status_json" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+stale_tag = " (STALE)" if s["stale"] else ""
+print(f"State:        {s['state']}{stale_tag}")
+print(f"Configured:   {s['configured']} (restic={s['hasRestic']}, rclone={s['hasRclone']}, remote={s['hasRemote']}, password={s['hasPassword']})")
+print(f"Repository:   {s['repository']}")
+print(f"Backup root:  {s['backupRoot']}")
+print(f"Last success: {s['lastSuccess'] or 'never'}")
+if s["hoursSinceSuccess"] is not None:
+    print(f"Age:          {s['hoursSinceSuccess']}h")
+if s["snapshotId"]:
+    print(f"Snapshot:     {s['snapshotId']}")
+if s["lastError"]:
+    print(f"Last error:   {s['lastError']}")
+PY
+}
+
+cmd_log() {
+  if [[ ! -f "${LOG_FILE}" ]]; then
+    echo "No backup log yet at ${LOG_FILE}"
+    return 0
+  fi
+  tail -n 100 "${LOG_FILE}"
+}
+
+cmd_setup() {
+  echo "=== Omarchy Google Drive Backup Setup ==="
+  echo
+  if ! check_deps; then
+    echo
+    read -r -p "Install restic and rclone now with pacman? [Y/n] " ans
+    if [[ "${ans:-Y}" =~ ^[Yy]$ ]]; then
+      sudo pacman -S --needed restic rclone
+    else
+      exit 1
+    fi
+  fi
+
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "Creating default config at ${CONFIG_FILE}"
+    cat > "${CONFIG_FILE}" <<EOF
+RCLONE_REMOTE="${RCLONE_REMOTE}"
+RCLONE_PATH="${RCLONE_PATH}"
+RESTIC_PASSWORD_FILE="${RESTIC_PASSWORD_FILE}"
+BACKUP_ROOT="${BACKUP_ROOT}"
+EXCLUDES_FILE="${EXCLUDES_FILE}"
+KEEP_DAILY=${KEEP_DAILY}
+KEEP_WEEKLY=${KEEP_WEEKLY}
+KEEP_MONTHLY=${KEEP_MONTHLY}
+STALE_HOURS=${STALE_HOURS}
+EXPORT_PACKAGES=${EXPORT_PACKAGES}
+NOTIFY_ON_SUCCESS=${NOTIFY_ON_SUCCESS}
+NOTIFY_ON_ERROR=${NOTIFY_ON_ERROR}
+EOF
+  fi
+
+  if ! remote_configured; then
+    echo
+    echo "Google Drive remote '${RCLONE_REMOTE}' is not configured yet."
+    echo "In 'rclone config': create a new remote named '${RCLONE_REMOTE}', type 'drive',"
+    echo "and use your own Google Cloud OAuth client_id and client_secret."
+    read -r -p "Launch 'rclone config' now? [Y/n] " ans
+    if [[ "${ans:-Y}" =~ ^[Yy]$ ]]; then
+      rclone config
+    fi
+  else
+    echo "rclone remote '${RCLONE_REMOTE}:' is already configured."
+  fi
+
+  if ! password_configured; then
+    echo
+    echo "Create a strong restic repository password."
+    echo "IMPORTANT: Store a copy in your password manager — backups cannot be restored without it."
+    read -r -s -p "Enter restic repository password: " pw1
+    echo
+    read -r -s -p "Confirm password: " pw2
+    echo
+    if [[ -z "${pw1}" || "${pw1}" != "${pw2}" ]]; then
+      echo "Passwords did not match or were empty." >&2
+      exit 1
+    fi
+    umask 077
+    printf '%s\n' "${pw1}" > "${RESTIC_PASSWORD_FILE}"
+    chmod 600 "${RESTIC_PASSWORD_FILE}"
+    echo "Saved password to ${RESTIC_PASSWORD_FILE} (mode 600)."
+  else
+    echo "Password file already exists at ${RESTIC_PASSWORD_FILE}."
+  fi
+
+  echo
+  cmd_init
+  echo
+  echo "Setup complete! Next steps:"
+  echo "  1. Test:   ${APP_NAME} backup --dry-run"
+  echo "  2. Run:    ${APP_NAME} backup"
+  echo "  3. Timer:  systemctl --user enable --now omarchy-gdrive-backup.timer omarchy-gdrive-prune.timer"
+}
+
+usage() {
+  cat <<EOF
+Usage: ${APP_NAME} <command> [args]
+
+Commands:
+  setup                           Guided interactive setup (deps, rclone, password, init)
+  init                            Initialize the encrypted restic repository on Google Drive
+  backup [--dry-run]              Back up \$HOME (using excludes.txt) to Google Drive
+  prune                           Apply retention policy and prune unused data
+  snapshots                       List recent snapshots
+  restore <snap> <dir> [paths...] Restore files from a snapshot into <dir>
+  status [--json]                 Show current backup status
+  log                             Show the last 100 lines of the backup log
+  help                            Show this help message
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+case "${cmd}" in
+  setup)     cmd_setup "$@" ;;
+  init)      cmd_init "$@" ;;
+  backup)    cmd_backup "$@" ;;
+  prune)     cmd_prune "$@" ;;
+  snapshots) cmd_snapshots "$@" ;;
+  restore)   cmd_restore "$@" ;;
+  status)    cmd_status "$@" ;;
+  log)       cmd_log "$@" ;;
+  help|-h|--help) usage ;;
+  *)
+    echo "Unknown command: ${cmd}" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

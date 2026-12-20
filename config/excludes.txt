@@ -1,0 +1,89 @@
+# Excludes for omarchy-gdrive-backup
+# Strategy: back up $HOME so all personal data, dotfiles, SSH/GPG keys,
+# configs, and local projects are protected — exclude only caches,
+# build outputs, and software that can be reinstalled after a crash.
+
+# --- Caches & temporary files ---
+.cache
+.thumbnails
+**/Cache
+**/cache
+**/CacheStorage
+**/CachedData
+**/Code Cache
+**/GPUCache
+**/ShaderCache
+**/Service Worker/CacheStorage
+.local/share/Trash
+.local/share/gvfs-metadata
+.local/state/coredump
+.local/state/omarchy-gdrive-backup/backup.log
+.local/state/omarchy-gdrive-backup/backup.lock
+
+# --- Reinstallable games, containers & runtimes ---
+.local/share/Steam
+.local/share/lutris
+.local/share/flatpak
+.local/share/containers
+.local/share/docker
+.local/share/mise/installs
+.local/share/mise/downloads
+.local/share/mise/shims
+.local/share/pnpm
+.local/share/cargo
+.local/share/rustup
+.local/share/go
+.local/share/uv
+.cargo
+.rustup
+.npm
+.nvm
+.bun
+.gradle
+.m2
+.ivy2
+.pub-cache
+.wine
+
+# --- Dependency & build artifact folders ---
+**/node_modules
+**/.venv
+**/venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.turbo
+**/.next
+**/.nuxt
+**/target/debug
+**/target/release
+**/target/incremental
+
+# --- Browser caches & crash dumps (bookmarks, history & profiles stay backed up) ---
+.config/google-chrome/*/Cache*
+.config/google-chrome/*/Code Cache
+.config/google-chrome/*/GPUCache
+.config/google-chrome/Crash Reports
+.config/google-chrome/WidevineCdm
+.config/chromium/*/Cache*
+.config/chromium/*/Code Cache
+.config/chromium/*/GPUCache
+.config/chromium/Crash Reports
+.config/BraveSoftware/*/Cache*
+.config/BraveSoftware/*/Code Cache
+.config/BraveSoftware/*/GPUCache
+.config/BraveSoftware/Brave-Browser/Crash Reports
+.mozilla/firefox/*/cache2
+.mozilla/firefox/*/startupCache
+.mozilla/firefox/*/storage/temporary
+
+# --- Ephemeral / large regenerable folders ---
+# Comment out the next line if you keep irreplaceable files in ~/Downloads
+Downloads
+
+# --- Optional: uncomment to skip VMs/ISOs ---
+# *.iso
+# *.qcow2
+# *.vdi

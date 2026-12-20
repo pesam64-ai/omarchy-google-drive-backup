@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "local.gdrive-backup",
+  "name": "Google Drive Backup",
+  "version": "1.0.0",
+  "author": "local",
+  "description": "Encrypted, versioned restic + rclone Google Drive backup status indicator and controls for Omarchy.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Google Drive Backup",
+    "category": "Utilities",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 60,
+      "staleHours": 48,
+      "terminal": "xdg-terminal-exec"
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "number",
+        "label": "Refresh interval (seconds)"
+      },
+      {
+        "key": "staleHours",
+        "type": "number",
+        "label": "Stale threshold (hours)"
+      },
+      {
+        "key": "terminal",
+        "type": "string",
+        "label": "Terminal command for interactive actions"
+      }
+    ]
+  }
+}

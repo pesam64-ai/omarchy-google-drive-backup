@@ -1,0 +1,10 @@
+[Unit]
+Description=Prune omarchy-gdrive-backup snapshots weekly
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=30m
+
+[Install]
+WantedBy=timers.target

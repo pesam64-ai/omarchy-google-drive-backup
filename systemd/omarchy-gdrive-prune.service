@@ -1,0 +1,11 @@
+[Unit]
+Description=Prune old restic snapshots on Google Drive (omarchy-gdrive-backup)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-gdrive-backup prune
+Nice=19
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
