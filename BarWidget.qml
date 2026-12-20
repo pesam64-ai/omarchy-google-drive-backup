@@ -53,8 +53,45 @@ Panel {
         filesNew: null,
         filesChanged: null,
         bytesAdded: null,
-        dryRun: false
+        dryRun: false,
+        schedule: "daily",
+        scheduleTime: "03:00",
+        scheduleWeekday: "Sun",
+        timerEnabled: false,
+        nextRun: null
     })
+
+    function scheduleLabel() {
+        var s = statusData.schedule || "daily";
+        var t = statusData.scheduleTime || "03:00";
+        var d = statusData.scheduleWeekday || "Sun";
+        if (s === "manual") return "Off";
+        if (s === "hourly") return "Hourly";
+        if (s === "every-6h") return "Every 6h";
+        if (s === "daily") return "Daily · " + t;
+        if (s === "weekly") return "Weekly · " + d + " " + t;
+        return s;
+    }
+
+    function applySchedule(preset, timeStr, weekday) {
+        var s = preset || statusData.schedule || "daily";
+        var t = timeStr || statusData.scheduleTime || "03:00";
+        var d = weekday || statusData.scheduleWeekday || "Sun";
+        root.runInBackground(["schedule", s, t, d]);
+    }
+
+    function shiftScheduleHour(delta) {
+        var cur = String(statusData.scheduleTime || "03:00");
+        var parts = cur.split(":");
+        var hh = parseInt(parts[0], 10);
+        var mm = parts.length > 1 ? parseInt(parts[1], 10) : 0;
+        if (isNaN(hh)) hh = 3;
+        if (isNaN(mm)) mm = 0;
+        hh = (hh + delta + 24) % 24;
+        var hhStr = (hh < 10 ? "0" : "") + hh;
+        var mmStr = (mm < 10 ? "0" : "") + mm;
+        applySchedule(statusData.schedule, hhStr + ":" + mmStr, statusData.scheduleWeekday);
+    }
 
     function formatAge(hours) {
         if (hours === null || hours === undefined) return "—";
@@ -211,7 +248,7 @@ Panel {
         open: root.opened
         focusTarget: keyCatcher
         contentWidth: panel.fittedContentWidth(Style.space(320))
-        contentHeight: panel.fittedContentHeight(contentCol.implicitHeight + Style.space(28), Style.space(420))
+        contentHeight: panel.fittedContentHeight(contentCol.implicitHeight + Style.space(28), Style.space(520))
 
         PanelKeyCatcher {
             id: keyCatcher
@@ -329,6 +366,175 @@ Panel {
                         font.family: root.fontFamily
                         font.pixelSize: 10
                         wrapMode: Text.Wrap
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: root.surfaceBorder
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            text: "Schedule"
+                            color: root.mutedForeground
+                            font.family: root.fontFamily
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+                        Item { Layout.fillWidth: true }
+                        Text {
+                            text: root.scheduleLabel()
+                            color: root.foreground
+                            font.family: root.fontFamily
+                            font.pixelSize: 11
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        Repeater {
+                            model: [
+                                { id: "hourly", label: "1h" },
+                                { id: "every-6h", label: "6h" },
+                                { id: "daily", label: "Daily" },
+                                { id: "weekly", label: "Weekly" },
+                                { id: "manual", label: "Off" }
+                            ]
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool active: (root.statusData.schedule || "daily") === modelData.id
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 24
+                                radius: 5
+                                color: active ? root.foreground : "transparent"
+                                border.color: active ? root.foreground : root.surfaceBorder
+                                border.width: 1
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: parent.modelData.label
+                                    color: parent.active ? root.surfaceBackground : root.foreground
+                                    font.family: root.fontFamily
+                                    font.pixelSize: 10
+                                    font.bold: parent.active
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.applySchedule(parent.modelData.id, null, null)
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        visible: (root.statusData.schedule || "daily") === "daily" || root.statusData.schedule === "weekly"
+
+                        Text {
+                            text: "Time"
+                            color: root.mutedForeground
+                            font.family: root.fontFamily
+                            font.pixelSize: 11
+                        }
+                        Item { Layout.fillWidth: true }
+
+                        Rectangle {
+                            Layout.preferredWidth: 26
+                            Layout.preferredHeight: 22
+                            radius: 5
+                            color: "transparent"
+                            border.color: root.surfaceBorder
+                            border.width: 1
+                            Text {
+                                anchors.centerIn: parent
+                                text: "−"
+                                color: root.foreground
+                                font.family: root.fontFamily
+                                font.pixelSize: 12
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.shiftScheduleHour(-1)
+                            }
+                        }
+
+                        Text {
+                            text: root.statusData.scheduleTime || "03:00"
+                            color: root.foreground
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            Layout.preferredWidth: 44
+                            horizontalAlignment: Text.AlignHCenter
+                        }
+
+                        Rectangle {
+                            Layout.preferredWidth: 26
+                            Layout.preferredHeight: 22
+                            radius: 5
+                            color: "transparent"
+                            border.color: root.surfaceBorder
+                            border.width: 1
+                            Text {
+                                anchors.centerIn: parent
+                                text: "+"
+                                color: root.foreground
+                                font.family: root.fontFamily
+                                font.pixelSize: 12
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.shiftScheduleHour(1)
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 3
+                        visible: root.statusData.schedule === "weekly"
+
+                        Repeater {
+                            model: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                            delegate: Rectangle {
+                                required property string modelData
+                                readonly property bool active: (root.statusData.scheduleWeekday || "Sun") === modelData
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 22
+                                radius: 4
+                                color: active ? root.foreground : "transparent"
+                                border.color: active ? root.foreground : root.surfaceBorder
+                                border.width: 1
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: parent.modelData.slice(0, 2)
+                                    color: parent.active ? root.surfaceBackground : root.foreground
+                                    font.family: root.fontFamily
+                                    font.pixelSize: 9
+                                    font.bold: parent.active
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.applySchedule("weekly", null, parent.modelData)
+                                }
+                            }
+                        }
                     }
                 }
 

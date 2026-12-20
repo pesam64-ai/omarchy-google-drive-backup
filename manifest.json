@@ -18,6 +18,9 @@
     "defaults": {
       "refreshIntervalSec": 60,
       "staleHours": 48,
+      "backupSchedule": "daily",
+      "backupTime": "03:00",
+      "backupWeekday": "Sun",
       "terminal": "xdg-terminal-exec"
     },
     "schema": [
@@ -30,6 +33,21 @@
         "key": "staleHours",
         "type": "number",
         "label": "Stale threshold (hours)"
+      },
+      {
+        "key": "backupSchedule",
+        "type": "string",
+        "label": "Backup schedule (hourly, every-6h, daily, weekly, manual)"
+      },
+      {
+        "key": "backupTime",
+        "type": "string",
+        "label": "Backup time (HH:MM, 24-hour, for daily/weekly)"
+      },
+      {
+        "key": "backupWeekday",
+        "type": "string",
+        "label": "Backup weekday (Mon–Sun, for weekly)"
       },
       {
         "key": "terminal",

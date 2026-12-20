@@ -21,6 +21,9 @@ EXCLUDES_FILE="${CONFIG_DIR}/excludes.txt"
 KEEP_DAILY=7
 KEEP_WEEKLY=4
 KEEP_MONTHLY=6
+BACKUP_SCHEDULE="daily"
+BACKUP_TIME="03:00"
+BACKUP_WEEKDAY="Sun"
 STALE_HOURS=48
 EXPORT_PACKAGES=true
 NOTIFY_ON_SUCCESS=false
@@ -125,11 +128,19 @@ emit_status_json() {
   remote_configured && has_remote=true
   password_configured && has_pw=true
 
-  python3 - "$STATUS_FILE" "$has_restic" "$has_rclone" "$has_remote" "$has_pw" "$RESTIC_REPOSITORY" "$STALE_HOURS" "$BACKUP_ROOT" <<'PY'
+  local timer_enabled=false next_run=""
+  if have_cmd systemctl; then
+    if systemctl --user is-enabled omarchy-gdrive-backup.timer >/dev/null 2>&1; then
+      timer_enabled=true
+      next_run="$(systemctl --user show omarchy-gdrive-backup.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)"
+    fi
+  fi
+
+  python3 - "$STATUS_FILE" "$has_restic" "$has_rclone" "$has_remote" "$has_pw" "$RESTIC_REPOSITORY" "$STALE_HOURS" "$BACKUP_ROOT" "$BACKUP_SCHEDULE" "$BACKUP_TIME" "$BACKUP_WEEKDAY" "$timer_enabled" "$next_run" <<'PY'
 import json, os, sys
 from datetime import datetime, timezone
 
-path, has_restic, has_rclone, has_remote, has_pw, repo, stale_hours, root = sys.argv[1:9]
+path, has_restic, has_rclone, has_remote, has_pw, repo, stale_hours, root, sched, sched_time, sched_day, timer_enabled, next_run = sys.argv[1:14]
 data = {}
 if os.path.exists(path):
     try:
@@ -173,6 +184,11 @@ out = {
     "filesChanged": data.get("filesChanged"),
     "bytesAdded": data.get("bytesAdded"),
     "dryRun": data.get("dryRun", False),
+    "schedule": sched,
+    "scheduleTime": sched_time,
+    "scheduleWeekday": sched_day,
+    "timerEnabled": timer_enabled == "true",
+    "nextRun": next_run or None,
 }
 print(json.dumps(out, indent=2))
 PY
@@ -347,6 +363,108 @@ if s["lastError"]:
 PY
 }
 
+set_config_value() {
+  local key="$1"
+  local val="$2"
+  touch "${CONFIG_FILE}"
+  python3 - "$CONFIG_FILE" "$key" "$val" <<'PY'
+import re, sys
+path, key, val = sys.argv[1:4]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.read().splitlines()
+pattern = re.compile(rf'^{re.escape(key)}=')
+new_line = f'{key}="{val}"'
+found = False
+for i, line in enumerate(lines):
+    if pattern.match(line):
+        lines[i] = new_line
+        found = True
+        break
+if not found:
+    lines.append(new_line)
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+}
+
+cmd_schedule() {
+  local timer_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omarchy-gdrive-backup.timer.d"
+  local dropin="${timer_dir}/schedule.conf"
+
+  if (( $# == 0 )); then
+    local enabled="no" next="none"
+    if have_cmd systemctl; then
+      if systemctl --user is-enabled omarchy-gdrive-backup.timer >/dev/null 2>&1; then
+        enabled="yes"
+        next="$(systemctl --user show omarchy-gdrive-backup.timer -p NextElapseUSecRealtime --value 2>/dev/null || echo 'unknown')"
+      fi
+    fi
+    echo "Schedule: ${BACKUP_SCHEDULE} (time=${BACKUP_TIME}, weekday=${BACKUP_WEEKDAY})"
+    echo "Enabled:  ${enabled}"
+    echo "Next run: ${next}"
+    return 0
+  fi
+
+  local sched="$1"
+  local sched_time="${2:-$BACKUP_TIME}"
+  local sched_day="${3:-$BACKUP_WEEKDAY}"
+
+  if [[ ! "${sched_time}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    echo "Invalid time '${sched_time}'. Use 24-hour HH:MM format (e.g. 03:00)." >&2
+    exit 1
+  fi
+
+  case "${sched_day}" in
+    Mon|Tue|Wed|Thu|Fri|Sat|Sun) ;;
+    *)
+      echo "Invalid weekday '${sched_day}'. Use Mon, Tue, Wed, Thu, Fri, Sat, or Sun." >&2
+      exit 1
+      ;;
+  esac
+
+  local on_calendar=""
+  case "${sched}" in
+    hourly)   on_calendar="hourly" ;;
+    every-6h) on_calendar="*-*-* 00/6:00:00" ;;
+    daily)    on_calendar="*-*-* ${sched_time}:00" ;;
+    weekly)   on_calendar="${sched_day} *-*-* ${sched_time}:00" ;;
+    manual|off)
+      sched="manual"
+      on_calendar=""
+      ;;
+    *)
+      on_calendar="${sched}"
+      ;;
+  esac
+
+  set_config_value "BACKUP_SCHEDULE" "${sched}"
+  set_config_value "BACKUP_TIME" "${sched_time}"
+  set_config_value "BACKUP_WEEKDAY" "${sched_day}"
+
+  if [[ "${sched}" == "manual" ]]; then
+    rm -f "${dropin}"
+    if have_cmd systemctl; then
+      systemctl --user disable --now omarchy-gdrive-backup.timer >/dev/null 2>&1 || true
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    log "Backup schedule set to manual (timer disabled)."
+  else
+    mkdir -p "${timer_dir}"
+    cat > "${dropin}" <<EOF
+[Timer]
+OnCalendar=
+OnCalendar=${on_calendar}
+Persistent=true
+RandomizedDelaySec=15m
+EOF
+    if have_cmd systemctl; then
+      systemctl --user daemon-reload
+      systemctl --user enable --now omarchy-gdrive-backup.timer
+    fi
+    log "Backup schedule updated: ${sched} (${on_calendar})"
+  fi
+}
+
 cmd_log() {
   if [[ ! -f "${LOG_FILE}" ]]; then
     echo "No backup log yet at ${LOG_FILE}"
@@ -440,6 +558,7 @@ Commands:
   snapshots                       List recent snapshots
   restore <snap> <dir> [paths...] Restore files from a snapshot into <dir>
   status [--json]                 Show current backup status
+  schedule [preset] [HH:MM] [Day] View or change schedule (hourly|every-6h|daily|weekly|manual)
   log                             Show the last 100 lines of the backup log
   help                            Show this help message
 EOF
@@ -455,6 +574,7 @@ case "${cmd}" in
   snapshots) cmd_snapshots "$@" ;;
   restore)   cmd_restore "$@" ;;
   status)    cmd_status "$@" ;;
+  schedule)  cmd_schedule "$@" ;;
   log)       cmd_log "$@" ;;
   help|-h|--help) usage ;;
   *)
