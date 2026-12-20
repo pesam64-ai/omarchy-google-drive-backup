@@ -21,6 +21,14 @@ Panel {
     readonly property color warnColor: "#f9e2af"
     readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
+    readonly property bool isVertical: root.vertical || (root.bar ? Boolean(root.bar.vertical) : false)
+    readonly property string barPosition: root.bar ? String(root.bar.position || "top") : "top"
+    readonly property int resolvedBarSize: {
+        if (root.bar && root.bar.barSize > 0) return root.bar.barSize;
+        if (root.barSize > 0) return root.barSize;
+        return 0;
+    }
+
     readonly property int refreshIntervalSec: Math.max(5, Number(setting("refreshIntervalSec", 60)))
     readonly property string terminalCmd: String(setting("terminal", "xdg-terminal-exec"))
     readonly property string backupCmd: "omarchy-gdrive-backup"
@@ -119,8 +127,12 @@ Panel {
         }
     }
 
-    implicitWidth: root.vertical ? (root.barSize > 0 ? root.barSize : button.implicitWidth) : button.implicitWidth
-    implicitHeight: root.vertical ? button.implicitHeight : (root.barSize > 0 ? root.barSize : button.implicitHeight)
+    implicitWidth: root.isVertical
+        ? (root.resolvedBarSize > 0 ? root.resolvedBarSize : button.implicitWidth)
+        : button.implicitWidth
+    implicitHeight: root.isVertical
+        ? button.implicitHeight
+        : (root.resolvedBarSize > 0 ? root.resolvedBarSize : button.implicitHeight)
 
     Process {
         id: statusProc
@@ -167,12 +179,12 @@ Panel {
         iconComponent: Component { Item {} }
 
         Text {
-            x: root.vertical
+            x: root.isVertical
                ? (button.width - width) / 2
                : (root.fixedEdge === "start" ? Style.space(6)
                   : (root.fixedEdge === "end" ? button.width - width - Style.space(6)
                      : (button.width - width) / 2))
-            y: root.vertical
+            y: root.isVertical
                ? (root.fixedEdge === "start" ? Style.space(6)
                   : (root.fixedEdge === "end" ? button.height - height - Style.space(6)
                      : (button.height - height) / 2))
