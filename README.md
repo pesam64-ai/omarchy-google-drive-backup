@@ -10,7 +10,7 @@ It backs up **`$HOME`** by default using a curated [excludes.txt](config/exclude
 - `config/config.env.example` — default settings (`gdrive`, `omarchy-backup`, retention, stale threshold)
 - `config/excludes.txt` — skips caches, `node_modules`, build outputs, Steam/Flatpak/containers, and `Downloads`
 - `systemd/` — daily backup timer and weekly prune timer (user units, low CPU/IO priority)
-- `plugin/` — Omarchy shell bar widget (`local.gdrive-backup`) showing status/age and quick actions
+- `manifest.json` & `BarWidget.qml` — Omarchy shell bar widget (`local.gdrive-backup`) showing status/age and quick actions
 - `install.sh` — installs CLI, config defaults, systemd units, and the bar plugin
 
 ## Quick Start
@@ -41,6 +41,10 @@ It backs up **`$HOME`** by default using a curated [excludes.txt](config/exclude
 5. **Enable the Omarchy bar widget:**
    ```bash
    omarchy plugin enable local.gdrive-backup
+   ```
+   Or install just the bar widget directly from GitHub:
+   ```bash
+   omarchy plugin add https://github.com/pesam64-ai/omarchy-google-drive-backup.git --enable
    ```
 
 ## Google Cloud OAuth Client (recommended)

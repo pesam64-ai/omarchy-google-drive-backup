@@ -30,8 +30,8 @@ install -m 644 "${REPO_DIR}/systemd/"*.service "${SYSTEMD_DIR}/"
 install -m 644 "${REPO_DIR}/systemd/"*.timer "${SYSTEMD_DIR}/"
 echo "Installed systemd user units -> ${SYSTEMD_DIR}/"
 
-install -m 644 "${REPO_DIR}/plugin/manifest.json" "${PLUGIN_DIR}/manifest.json"
-install -m 644 "${REPO_DIR}/plugin/BarWidget.qml" "${PLUGIN_DIR}/BarWidget.qml"
+install -m 644 "${REPO_DIR}/manifest.json" "${PLUGIN_DIR}/manifest.json"
+install -m 644 "${REPO_DIR}/BarWidget.qml" "${PLUGIN_DIR}/BarWidget.qml"
 echo "Installed Omarchy bar plugin -> ${PLUGIN_DIR}/"
 
 echo
