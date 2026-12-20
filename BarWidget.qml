@@ -119,8 +119,8 @@ Panel {
         }
     }
 
-    implicitWidth: button.implicitWidth
-    implicitHeight: button.implicitHeight
+    implicitWidth: root.vertical ? (root.barSize > 0 ? root.barSize : button.implicitWidth) : button.implicitWidth
+    implicitHeight: root.vertical ? button.implicitHeight : (root.barSize > 0 ? root.barSize : button.implicitHeight)
 
     Process {
         id: statusProc
@@ -167,8 +167,16 @@ Panel {
         iconComponent: Component { Item {} }
 
         Text {
-            x: (button.width - width) / 2
-            y: (button.height - height) / 2
+            x: root.vertical
+               ? (button.width - width) / 2
+               : (root.fixedEdge === "start" ? Style.space(6)
+                  : (root.fixedEdge === "end" ? button.width - width - Style.space(6)
+                     : (button.width - width) / 2))
+            y: root.vertical
+               ? (root.fixedEdge === "start" ? Style.space(6)
+                  : (root.fixedEdge === "end" ? button.height - height - Style.space(6)
+                     : (button.height - height) / 2))
+               : (button.height - height) / 2
             text: "󰅟"
             color: root.indicatorColor()
             font.family: root.fontFamily
@@ -240,7 +248,7 @@ Panel {
 
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 1
+                    Layout.preferredHeight: 1
                     color: root.surfaceBorder
                 }
 
@@ -319,7 +327,7 @@ Panel {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 30
+                        Layout.preferredHeight: 30
                         radius: 6
                         color: root.foreground
                         opacity: root.statusData.state === "running" ? 0.5 : 1.0
@@ -341,7 +349,7 @@ Panel {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 30
+                        Layout.preferredHeight: 30
                         radius: 6
                         color: "transparent"
                         border.color: root.surfaceBorder
@@ -368,7 +376,7 @@ Panel {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 28
+                        Layout.preferredHeight: 28
                         radius: 6
                         color: "transparent"
                         border.color: root.surfaceBorder
@@ -389,7 +397,7 @@ Panel {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 28
+                        Layout.preferredHeight: 28
                         radius: 6
                         color: "transparent"
                         border.color: root.surfaceBorder

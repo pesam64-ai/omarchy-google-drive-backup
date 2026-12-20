@@ -3,7 +3,8 @@
   "id": "local.gdrive-backup",
   "name": "Google Drive Backup",
   "version": "1.0.0",
-  "author": "local",
+  "author": "pesam64-ai",
+  "license": "MIT",
   "description": "Encrypted, versioned restic + rclone Google Drive backup status indicator and controls for Omarchy.",
   "kinds": ["bar-widget"],
   "entryPoints": {
