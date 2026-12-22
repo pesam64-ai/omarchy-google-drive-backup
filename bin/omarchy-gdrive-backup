@@ -29,7 +29,12 @@ EXPORT_PACKAGES=true
 NOTIFY_ON_SUCCESS=false
 NOTIFY_ON_ERROR=true
 
-mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
+if [[ -L "${CONFIG_DIR}" || -L "${STATE_DIR}" ]]; then
+  echo "ERROR: Refusing to use symlinked config/state directory." >&2
+  exit 1
+fi
+mkdir -p -m 700 "${CONFIG_DIR}" "${STATE_DIR}"
+chmod 700 "${CONFIG_DIR}" "${STATE_DIR}" 2>/dev/null || true
 
 if [[ -f "${CONFIG_FILE}" ]]; then
   # shellcheck disable=SC1090
@@ -66,8 +71,31 @@ remote_configured() {
   have_cmd rclone && rclone listremotes 2>/dev/null | grep -Fxq "${RCLONE_REMOTE}:"
 }
 
+validate_password_file() {
+  local pw_file="${RESTIC_PASSWORD_FILE}"
+  if [[ -L "${pw_file}" ]]; then
+    echo "ERROR: Password file '${pw_file}' must not be a symlink." >&2
+    return 1
+  fi
+  if [[ ! -f "${pw_file}" || ! -s "${pw_file}" ]]; then
+    echo "ERROR: Password file missing or empty at '${pw_file}'." >&2
+    return 1
+  fi
+  if [[ ! -O "${pw_file}" ]]; then
+    echo "ERROR: Password file '${pw_file}' is not owned by the current user." >&2
+    return 1
+  fi
+  local mode
+  mode="$(stat -c '%a' "${pw_file}" 2>/dev/null || true)"
+  if [[ "${mode}" != "600" && "${mode}" != "400" ]]; then
+    echo "ERROR: Password file '${pw_file}' has insecure permissions (${mode:-unknown}); run 'chmod 600 ${pw_file}'." >&2
+    return 1
+  fi
+  return 0
+}
+
 password_configured() {
-  [[ -s "${RESTIC_PASSWORD_FILE}" ]]
+  validate_password_file >/dev/null 2>&1
 }
 
 check_deps() {
@@ -84,11 +112,14 @@ check_deps() {
 
 write_status() {
   python3 - "$STATUS_FILE" "$@" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 path = sys.argv[1]
 args = sys.argv[2:]
+if os.path.islink(path):
+    raise SystemExit(f"ERROR: Refusing to write symlinked status file: {path}")
+
 data = {}
-if os.path.exists(path):
+if os.path.isfile(path) and not os.path.islink(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -113,11 +144,22 @@ while i < len(args):
     else:
         data[k] = v
 
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-os.replace(tmp, path)
+state_dir = os.path.dirname(os.path.abspath(path))
+fd, tmp = tempfile.mkstemp(prefix=".status.", suffix=".tmp", dir=state_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 PY
 }
 
@@ -211,8 +253,8 @@ cmd_init() {
     echo "rclone remote '${RCLONE_REMOTE}:' not found. Run '${APP_NAME} setup' or 'rclone config'." >&2
     exit 1
   fi
-  if ! password_configured; then
-    echo "Password file missing at ${RESTIC_PASSWORD_FILE}. Run '${APP_NAME} setup' first." >&2
+  if ! validate_password_file; then
+    echo "Run '${APP_NAME} setup' to create or fix the password file." >&2
     exit 1
   fi
   log "Initializing restic repository at ${RESTIC_REPOSITORY}..."
@@ -237,9 +279,19 @@ cmd_backup() {
     [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "rclone remote '${RCLONE_REMOTE}:' is not configured."
     exit 1
   fi
-  if ! password_configured; then
-    write_status state error lastError "Password file missing at ${RESTIC_PASSWORD_FILE}"
-    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "Missing restic password file."
+  if ! validate_password_file; then
+    local pw_err
+    pw_err="$(validate_password_file 2>&1 || true)"
+    write_status state error lastError "${pw_err:-Invalid restic password file at ${RESTIC_PASSWORD_FILE}}"
+    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "${pw_err:-Invalid restic password file.}"
+    exit 1
+  fi
+
+  if [[ -z "${EXCLUDES_FILE}" || ! -f "${EXCLUDES_FILE}" || ! -r "${EXCLUDES_FILE}" ]]; then
+    local ex_err="Exclusions file missing or unreadable at ${EXCLUDES_FILE:-<unset>}; aborting to avoid backing up excluded data."
+    log "ERROR: ${ex_err}"
+    write_status state error lastError "${ex_err}"
+    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "${ex_err}"
     exit 1
   fi
 
@@ -257,10 +309,7 @@ cmd_backup() {
   log "Starting backup (dry_run=${dry_run}) of ${BACKUP_ROOT} -> ${RESTIC_REPOSITORY}"
   export_package_lists
 
-  local restic_args=(backup "${BACKUP_ROOT}" --json --one-file-system)
-  if [[ -f "${EXCLUDES_FILE}" ]]; then
-    restic_args+=(--exclude-file "${EXCLUDES_FILE}")
-  fi
+  local restic_args=(backup "${BACKUP_ROOT}" --json --one-file-system --exclude-file "${EXCLUDES_FILE}")
   if [[ "${dry_run}" == "true" ]]; then
     restic_args+=(--dry-run)
   fi
@@ -517,7 +566,12 @@ EOF
     echo "rclone remote '${RCLONE_REMOTE}:' is already configured."
   fi
 
-  if ! password_configured; then
+  if [[ -e "${RESTIC_PASSWORD_FILE}" || -L "${RESTIC_PASSWORD_FILE}" ]]; then
+    if ! validate_password_file; then
+      exit 1
+    fi
+    echo "Password file already exists at ${RESTIC_PASSWORD_FILE}."
+  else
     echo
     echo "Create a strong restic repository password."
     echo "IMPORTANT: Store a copy in your password manager — backups cannot be restored without it."
@@ -529,12 +583,26 @@ EOF
       echo "Passwords did not match or were empty." >&2
       exit 1
     fi
-    umask 077
-    printf '%s\n' "${pw1}" > "${RESTIC_PASSWORD_FILE}"
-    chmod 600 "${RESTIC_PASSWORD_FILE}"
+    printf '%s\n' "${pw1}" | python3 -c '
+import os, sys
+path = sys.argv[1]
+pw = sys.stdin.read()
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(pw)
+        f.flush()
+        os.fsync(f.fileno())
+except Exception:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    raise
+' "$RESTIC_PASSWORD_FILE"
+    unset pw1 pw2
     echo "Saved password to ${RESTIC_PASSWORD_FILE} (mode 600)."
-  else
-    echo "Password file already exists at ${RESTIC_PASSWORD_FILE}."
   fi
 
   echo
