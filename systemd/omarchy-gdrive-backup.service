@@ -1,3 +1,4 @@
+# Managed-By: omarchy-google-drive-backup
 [Unit]
 Description=Encrypted restic backup to Google Drive (omarchy-gdrive-backup)
 After=network-online.target

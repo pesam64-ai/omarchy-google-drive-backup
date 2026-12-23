@@ -1,3 +1,4 @@
+# Managed-By: omarchy-google-drive-backup
 [Unit]
 Description=Prune omarchy-gdrive-backup snapshots weekly
 

@@ -43,7 +43,7 @@ belongs_to_install() {
       grep -Fq 'APP_NAME="omarchy-gdrive-backup"' "${target}" 2>/dev/null
       ;;
     systemd)
-      grep -Fq 'omarchy-gdrive-backup' "${target}" 2>/dev/null
+      grep -Fxq '# Managed-By: omarchy-google-drive-backup' "${target}" 2>/dev/null
       ;;
     manifest)
       python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("id")=="local.gdrive-backup" else 1)' "${target}" 2>/dev/null
