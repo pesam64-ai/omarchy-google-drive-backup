@@ -51,6 +51,9 @@ belongs_to_install() {
     qml)
       grep -Fq 'moduleName: "gdrive-backup"' "${target}" 2>/dev/null
       ;;
+    restore_qml|restore_js)
+      grep -Fxq '// Managed-By: omarchy-google-drive-backup' "${target}" 2>/dev/null
+      ;;
     *)
       return 1
       ;;
@@ -61,6 +64,8 @@ belongs_to_install() {
 CLI_TARGET="${BIN_DIR}/omarchy-gdrive-backup"
 PLUGIN_MANIFEST_TARGET="${PLUGIN_DIR}/manifest.json"
 PLUGIN_QML_TARGET="${PLUGIN_DIR}/BarWidget.qml"
+PLUGIN_RESTORE_QML_TARGET="${PLUGIN_DIR}/RestoreView.qml"
+PLUGIN_RESTORE_JS_TARGET="${PLUGIN_DIR}/RestoreModel.js"
 
 declare -a CONFLICTS=()
 declare -a SYSTEMD_SOURCES=()
@@ -93,6 +98,18 @@ fi
 if [[ -e "${PLUGIN_QML_TARGET}" || -L "${PLUGIN_QML_TARGET}" ]]; then
   if ! belongs_to_install "${PLUGIN_QML_TARGET}" "qml"; then
     CONFLICTS+=("${PLUGIN_QML_TARGET}")
+  fi
+fi
+
+if [[ -e "${PLUGIN_RESTORE_QML_TARGET}" || -L "${PLUGIN_RESTORE_QML_TARGET}" ]]; then
+  if ! belongs_to_install "${PLUGIN_RESTORE_QML_TARGET}" "restore_qml"; then
+    CONFLICTS+=("${PLUGIN_RESTORE_QML_TARGET}")
+  fi
+fi
+
+if [[ -e "${PLUGIN_RESTORE_JS_TARGET}" || -L "${PLUGIN_RESTORE_JS_TARGET}" ]]; then
+  if ! belongs_to_install "${PLUGIN_RESTORE_JS_TARGET}" "restore_js"; then
+    CONFLICTS+=("${PLUGIN_RESTORE_JS_TARGET}")
   fi
 fi
 
@@ -137,10 +154,12 @@ echo "Installed systemd user units -> ${SYSTEMD_DIR}/"
 
 install -m 644 "${REPO_DIR}/manifest.json" "${PLUGIN_MANIFEST_TARGET}"
 install -m 644 "${REPO_DIR}/BarWidget.qml" "${PLUGIN_QML_TARGET}"
+install -m 644 "${REPO_DIR}/RestoreView.qml" "${PLUGIN_RESTORE_QML_TARGET}"
+install -m 644 "${REPO_DIR}/RestoreModel.js" "${PLUGIN_RESTORE_JS_TARGET}"
 echo "Installed Omarchy bar plugin -> ${PLUGIN_DIR}/"
 
 # Record owned targets atomically for future upgrades
-python3 - "${INSTALL_MANIFEST}" "${CLI_TARGET}" "${PLUGIN_MANIFEST_TARGET}" "${PLUGIN_QML_TARGET}" "${SYSTEMD_TARGETS[@]}" <<'PY'
+python3 - "${INSTALL_MANIFEST}" "${CLI_TARGET}" "${PLUGIN_MANIFEST_TARGET}" "${PLUGIN_QML_TARGET}" "${PLUGIN_RESTORE_QML_TARGET}" "${PLUGIN_RESTORE_JS_TARGET}" "${SYSTEMD_TARGETS[@]}" <<'PY'
 import os, sys, tempfile
 manifest = sys.argv[1]
 entries = sys.argv[2:]
@@ -166,3 +185,4 @@ echo "Done! Next steps:"
 echo "  1. Run setup:         omarchy-gdrive-backup setup"
 echo "  2. Enable timers:     systemctl --user daemon-reload && systemctl --user enable --now omarchy-gdrive-backup.timer omarchy-gdrive-prune.timer"
 echo "  3. Enable bar widget: omarchy plugin enable local.gdrive-backup"
+echo "  4. Reload shell:      omarchy-restart-shell"

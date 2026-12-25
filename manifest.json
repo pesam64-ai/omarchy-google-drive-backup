@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "local.gdrive-backup",
   "name": "Google Drive Backup",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "pesam64-ai",
   "license": "MIT",
-  "description": "Encrypted, versioned restic + rclone Google Drive backup status indicator and controls for Omarchy.",
+  "description": "Encrypted, versioned restic + rclone Google Drive backup indicator, scheduler, and interactive snapshot/folder/file restore for Omarchy.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
@@ -21,6 +21,7 @@
       "backupSchedule": "daily",
       "backupTime": "03:00",
       "backupWeekday": "Sun",
+      "defaultRestoreDir": "~/Restored",
       "terminal": "xdg-terminal-exec"
     },
     "schema": [
@@ -48,6 +49,11 @@
         "key": "backupWeekday",
         "type": "string",
         "label": "Backup weekday (Mon–Sun, for weekly)"
+      },
+      {
+        "key": "defaultRestoreDir",
+        "type": "string",
+        "label": "Default restore folder"
       },
       {
         "key": "terminal",

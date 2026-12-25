@@ -29,6 +29,22 @@ EXPORT_PACKAGES=true
 NOTIFY_ON_SUCCESS=false
 NOTIFY_ON_ERROR=true
 
+_TMP_FILES=()
+cleanup_tmp_files() {
+  if (( ${#_TMP_FILES[@]} > 0 )); then
+    rm -f "${_TMP_FILES[@]}" 2>/dev/null || true
+  fi
+}
+trap cleanup_tmp_files EXIT
+
+make_tmp_file() {
+  local __var="$1"
+  local __f
+  __f="$(mktemp)"
+  _TMP_FILES+=("${__f}")
+  printf -v "${__var}" '%s' "${__f}"
+}
+
 if [[ -L "${CONFIG_DIR}" || -L "${STATE_DIR}" ]]; then
   echo "ERROR: Refusing to use symlinked config/state directory." >&2
   exit 1
@@ -52,6 +68,12 @@ log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S')"
   printf '[%s] %s\n' "${ts}" "$*" | tee -a "${LOG_FILE}"
+}
+
+log_quiet() {
+  local ts
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  printf '[%s] %s\n' "${ts}" "$*" >> "${LOG_FILE}"
 }
 
 notify() {
@@ -108,6 +130,53 @@ check_deps() {
     return 1
   fi
   return 0
+}
+
+validate_snapshot_id() {
+  local snap="${1:-}"
+  if [[ "${snap}" == "latest" || "${snap}" =~ ^[0-9a-fA-F]{4,64}$ ]]; then
+    return 0
+  fi
+  echo "ERROR: Invalid snapshot ID '${snap}'." >&2
+  return 1
+}
+
+require_configured_repo() {
+  if [[ "${RESTIC_REPOSITORY}" == rclone:* ]]; then
+    check_deps
+    if ! remote_configured; then
+      echo "rclone remote '${RCLONE_REMOTE}:' not found. Run '${APP_NAME} setup' or 'rclone config'." >&2
+      return 1
+    fi
+  else
+    if ! have_cmd restic; then
+      echo "ERROR: Missing required package: restic" >&2
+      echo "Install it with: sudo pacman -S restic" >&2
+      return 1
+    fi
+  fi
+  if ! validate_password_file; then
+    echo "Run '${APP_NAME} setup' to create or fix the password file." >&2
+    return 1
+  fi
+  return 0
+}
+
+clamp_int() {
+  local val="$1"
+  local min_v="$2"
+  local max_v="$3"
+  local label="$4"
+  if [[ ! "${val}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Invalid ${label} '${val}'. Expected a positive integer." >&2
+    return 1
+  fi
+  if (( val < min_v )); then
+    val="${min_v}"
+  elif (( val > max_v )); then
+    val="${max_v}"
+  fi
+  printf '%s\n' "${val}"
 }
 
 write_status() {
@@ -264,7 +333,23 @@ cmd_init() {
     restic init
     log "Repository initialized."
   fi
-  write_status state idle lastError __NULL__
+  local next_state="idle"
+  if [[ -f "${STATUS_FILE}" && ! -L "${STATUS_FILE}" ]]; then
+    next_state="$(python3 - "${STATUS_FILE}" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("state") == "ok" or data.get("lastSuccess"):
+        print("ok")
+        raise SystemExit(0)
+except Exception:
+    pass
+print("idle")
+PY
+)"
+  fi
+  write_status state "${next_state}" lastError __NULL__
 }
 
 cmd_backup() {
@@ -366,25 +451,786 @@ cmd_prune() {
 }
 
 cmd_snapshots() {
-  check_deps
-  restic snapshots --latest 20
+  local json_mode=false
+  local latest=20
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)
+        json_mode=true
+        shift
+        ;;
+      --latest)
+        if (( $# < 2 )); then
+          echo "ERROR: --latest requires a value." >&2
+          exit 1
+        fi
+        latest="$(clamp_int "$2" 1 100 "--latest")" || exit 1
+        shift 2
+        ;;
+      *)
+        echo "ERROR: Unknown option for snapshots: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  require_configured_repo
+
+  if [[ "${json_mode}" != "true" ]]; then
+    restic snapshots --no-lock --latest "${latest}"
+    return 0
+  fi
+
+  local out_file err_file rc=0
+  make_tmp_file out_file
+  make_tmp_file err_file
+  restic snapshots --no-lock --json --latest "${latest}" >"${out_file}" 2>"${err_file}" || rc=$?
+  if (( rc != 0 )); then
+    cat "${err_file}" >&2
+    rm -f "${out_file}" "${err_file}"
+    exit "${rc}"
+  fi
+
+  python3 - "${out_file}" <<'PY'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    raw = f.read().strip()
+
+if not raw:
+    items = []
+else:
+    parsed = json.loads(raw)
+    items = parsed if isinstance(parsed, list) else []
+
+out = []
+for s in items:
+    if not isinstance(s, dict):
+        continue
+    summary = s.get("summary") or {}
+    snap_id = s.get("id") or ""
+    short_id = s.get("short_id") or snap_id[:8]
+    out.append({
+        "id": snap_id,
+        "shortId": short_id,
+        "time": s.get("time") or "",
+        "hostname": s.get("hostname") or "",
+        "paths": s.get("paths") or [],
+        "tags": s.get("tags") or [],
+        "totalFiles": summary.get("total_files_processed"),
+        "totalBytes": summary.get("total_bytes_processed"),
+    })
+
+out.sort(key=lambda x: x.get("time", ""), reverse=True)
+print(json.dumps(out))
+PY
+  rm -f "${out_file}" "${err_file}"
+}
+
+cmd_ls() {
+  local snap=""
+  local dir=""
+  local json_mode=false
+  local limit=1000
+  local positional=()
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)
+        json_mode=true
+        shift
+        ;;
+      --limit)
+        if (( $# < 2 )); then
+          echo "ERROR: --limit requires a value." >&2
+          exit 1
+        fi
+        limit="$(clamp_int "$2" 1 5000 "--limit")" || exit 1
+        shift 2
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          positional+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        echo "ERROR: Unknown option for ls: $1" >&2
+        exit 1
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if (( ${#positional[@]} < 1 || ${#positional[@]} > 2 )); then
+    echo "Usage: ${APP_NAME} ls <snapshot-id|latest> [dir] [--json] [--limit N]" >&2
+    exit 1
+  fi
+
+  snap="${positional[0]}"
+  dir="${positional[1]:-}"
+
+  require_configured_repo
+  validate_snapshot_id "${snap}"
+
+  if [[ -z "${dir}" ]]; then
+    local snap_json_args=(snapshots --no-lock --json)
+    if [[ "${snap}" == "latest" ]]; then
+      snap_json_args+=(--latest 1)
+    else
+      snap_json_args+=(-- "${snap}")
+    fi
+    local snap_meta_out snap_meta_err rc=0
+    make_tmp_file snap_meta_out
+    make_tmp_file snap_meta_err
+    restic "${snap_json_args[@]}" >"${snap_meta_out}" 2>"${snap_meta_err}" || rc=$?
+    if (( rc != 0 )); then
+      cat "${snap_meta_err}" >&2
+      rm -f "${snap_meta_out}" "${snap_meta_err}"
+      exit "${rc}"
+    fi
+    dir="$(python3 - "${snap_meta_out}" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    raw = f.read().strip()
+data = json.loads(raw) if raw else []
+if isinstance(data, list) and data:
+    paths = data[-1].get("paths") or []
+    if paths:
+        print(paths[0])
+        raise SystemExit(0)
+print("/")
+PY
+)"
+    rm -f "${snap_meta_out}" "${snap_meta_err}"
+  fi
+
+  if [[ "${dir}" != /* ]]; then
+    echo "ERROR: Directory path must be absolute (start with '/'): '${dir}'" >&2
+    exit 1
+  fi
+  dir="$(python3 -c 'import posixpath, sys; p = posixpath.normpath(sys.argv[1]); print("/" if not p.startswith("/") else p)' "${dir}")"
+
+  if [[ "${json_mode}" != "true" ]]; then
+    restic ls --no-lock -- "${snap}" "${dir}"
+    return 0
+  fi
+
+  local out_file err_file rc=0
+  make_tmp_file out_file
+  make_tmp_file err_file
+  restic ls --no-lock --json -- "${snap}" "${dir}" >"${out_file}" 2>"${err_file}" || rc=$?
+  if (( rc != 0 )); then
+    cat "${err_file}" >&2
+    rm -f "${out_file}" "${err_file}"
+    exit "${rc}"
+  fi
+
+  python3 - "${out_file}" "${dir}" "${limit}" <<'PY'
+import json, os, posixpath, sys
+
+out_path, raw_dir, limit_str = sys.argv[1:4]
+limit = int(limit_str)
+norm_dir = posixpath.normpath(raw_dir)
+if not norm_dir.startswith("/"):
+    norm_dir = "/" + norm_dir
+
+short_id = ""
+root_paths = []
+entries = []
+seen = set()
+
+with open(out_path, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        mtype = obj.get("message_type") or obj.get("struct_type") or ""
+        if mtype == "snapshot":
+            short_id = obj.get("short_id") or (obj.get("id") or "")[:8]
+            root_paths = obj.get("paths") or []
+        elif mtype == "node":
+            np = obj.get("path") or ""
+            if not np:
+                continue
+            np_norm = posixpath.normpath(np)
+            if np_norm == norm_dir:
+                continue
+            if posixpath.dirname(np_norm) != norm_dir:
+                continue
+            if np_norm in seen:
+                continue
+            seen.add(np_norm)
+            entries.append({
+                "name": obj.get("name") or posixpath.basename(np_norm),
+                "path": np_norm,
+                "type": obj.get("type") or "file",
+                "size": int(obj.get("size") or 0),
+                "mtime": obj.get("mtime") or "",
+            })
+
+entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["name"].lower(), e["name"]))
+total_count = len(entries)
+truncated = total_count > limit
+print(json.dumps({
+    "snapshot": short_id,
+    "rootPaths": root_paths,
+    "dir": norm_dir,
+    "totalCount": total_count,
+    "truncated": truncated,
+    "entries": entries[:limit],
+}))
+PY
+  rm -f "${out_file}" "${err_file}"
+}
+
+cmd_find() {
+  local snap=""
+  local query=""
+  local dir_prefix=""
+  local json_mode=false
+  local limit=200
+  local positional=()
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)
+        json_mode=true
+        shift
+        ;;
+      --dir)
+        if (( $# < 2 )); then
+          echo "ERROR: --dir requires a value." >&2
+          exit 1
+        fi
+        dir_prefix="$2"
+        shift 2
+        ;;
+      --limit)
+        if (( $# < 2 )); then
+          echo "ERROR: --limit requires a value." >&2
+          exit 1
+        fi
+        limit="$(clamp_int "$2" 1 1000 "--limit")" || exit 1
+        shift 2
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          positional+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        echo "ERROR: Unknown option for find: $1" >&2
+        exit 1
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if (( ${#positional[@]} != 2 )); then
+    echo "Usage: ${APP_NAME} find <snapshot-id|latest> <query> [--dir <prefix>] [--json] [--limit N]" >&2
+    exit 1
+  fi
+
+  snap="${positional[0]}"
+  query="${positional[1]}"
+
+  require_configured_repo
+  validate_snapshot_id "${snap}"
+
+  if [[ -z "${query}" ]]; then
+    echo "ERROR: Search query must not be empty." >&2
+    exit 1
+  fi
+  if [[ -n "${dir_prefix}" && "${dir_prefix}" != /* ]]; then
+    echo "ERROR: --dir prefix must be absolute (start with '/'): '${dir_prefix}'" >&2
+    exit 1
+  fi
+  if [[ -n "${dir_prefix}" ]]; then
+    dir_prefix="$(python3 -c 'import posixpath, sys; p = posixpath.normpath(sys.argv[1]); print("/" if not p.startswith("/") else p)' "${dir_prefix}")"
+  fi
+
+  local pattern
+  pattern="$(python3 -c '
+import sys
+q = sys.argv[1]
+escaped = []
+for ch in q:
+    if ch in "\\*?[]":
+        escaped.append("\\" + ch)
+    else:
+        escaped.append(ch)
+print("*" + "".join(escaped) + "*")
+' "${query}")"
+
+  local out_file err_file rc=0
+  make_tmp_file out_file
+  make_tmp_file err_file
+  restic find --no-lock --json -i -s "${snap}" -- "${pattern}" >"${out_file}" 2>"${err_file}" || rc=$?
+  if (( rc != 0 )); then
+    cat "${err_file}" >&2
+    rm -f "${out_file}" "${err_file}"
+    exit "${rc}"
+  fi
+
+  python3 - "${out_file}" "${dir_prefix}" "${query}" "${limit}" "${json_mode}" <<'PY'
+import json, posixpath, sys
+
+out_path, dir_prefix, query, limit_str, json_mode = sys.argv[1:6]
+limit = int(limit_str)
+norm_prefix = ""
+if dir_prefix:
+    norm_prefix = posixpath.normpath(dir_prefix)
+    if not norm_prefix.startswith("/"):
+        norm_prefix = "/" + norm_prefix
+
+with open(out_path, "r", encoding="utf-8") as f:
+    raw = f.read().strip()
+
+blocks = json.loads(raw) if raw else []
+if not isinstance(blocks, list):
+    blocks = []
+
+snap_short = ""
+entries = []
+seen = set()
+
+for block in blocks:
+    if not isinstance(block, dict):
+        continue
+    if not snap_short:
+        sid = block.get("snapshot") or ""
+        snap_short = sid[:8]
+    for m in (block.get("matches") or []):
+        mp = m.get("path") or ""
+        if not mp:
+            continue
+        mp_norm = posixpath.normpath(mp)
+        if norm_prefix and norm_prefix != "/":
+            if mp_norm != norm_prefix and not mp_norm.startswith(norm_prefix + "/"):
+                continue
+        if mp_norm in seen:
+            continue
+        seen.add(mp_norm)
+        entries.append({
+            "name": posixpath.basename(mp_norm) or mp_norm,
+            "path": mp_norm,
+            "type": m.get("type") or "file",
+            "size": int(m.get("size") or 0),
+            "mtime": m.get("mtime") or "",
+        })
+
+entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["path"].lower(), e["path"]))
+total_count = len(entries)
+truncated = total_count > limit
+
+if json_mode != "true":
+    for e in entries[:limit]:
+        print(e["path"])
+else:
+    print(json.dumps({
+        "snapshot": snap_short,
+        "dir": norm_prefix or "/",
+        "query": query,
+        "totalCount": total_count,
+        "truncated": truncated,
+        "entries": entries[:limit],
+    }))
+PY
+  rm -f "${out_file}" "${err_file}"
 }
 
 cmd_restore() {
-  check_deps
-  if (( $# < 2 )); then
-    echo "Usage: ${APP_NAME} restore <snapshot-id|latest> <target-dir> [include-path...]" >&2
+  if (( $# < 1 )); then
+    echo "Usage: ${APP_NAME} restore <snapshot-id|latest> --target <dir> [--root <root>] [--overwrite always|if-changed|if-newer|never] [--include <path>...] [--include-file <file>] [--dry-run] [--verify] [--json]" >&2
+    echo "   or: ${APP_NAME} restore <snapshot-id|latest> <target-dir> [include-path...]" >&2
     exit 1
   fi
+
   local snap="$1"
-  local target="$2"
-  shift 2
-  mkdir -p "${target}"
-  local args=(restore "${snap}" --target "${target}")
-  for p in "$@"; do
-    args+=(--include "${p}")
+  shift
+
+  local target=""
+  local root_path=""
+  local overwrite="always"
+  local dry_run=false
+  local verify=false
+  local json_mode=false
+  local include_file_in=""
+  local includes=()
+  local positional=()
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --target|-t)
+        if (( $# < 2 )); then
+          echo "ERROR: $1 requires a directory path." >&2
+          exit 1
+        fi
+        target="$2"
+        shift 2
+        ;;
+      --root)
+        if (( $# < 2 )); then
+          echo "ERROR: --root requires a path." >&2
+          exit 1
+        fi
+        root_path="$2"
+        shift 2
+        ;;
+      --overwrite)
+        if (( $# < 2 )); then
+          echo "ERROR: --overwrite requires a value." >&2
+          exit 1
+        fi
+        overwrite="$2"
+        shift 2
+        ;;
+      --include|-i)
+        if (( $# < 2 )); then
+          echo "ERROR: $1 requires a path." >&2
+          exit 1
+        fi
+        includes+=("$2")
+        shift 2
+        ;;
+      --include-file)
+        if (( $# < 2 )); then
+          echo "ERROR: --include-file requires a file path." >&2
+          exit 1
+        fi
+        include_file_in="$2"
+        shift 2
+        ;;
+      --dry-run)
+        dry_run=true
+        shift
+        ;;
+      --verify)
+        verify=true
+        shift
+        ;;
+      --json)
+        json_mode=true
+        shift
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          positional+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        echo "ERROR: Unknown option for restore: $1" >&2
+        exit 1
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
   done
-  restic "${args[@]}"
+
+  # Backward-compatible positional syntax: <snap> <target-dir> [include-path...]
+  if [[ -z "${target}" && ${#positional[@]} -ge 1 ]]; then
+    target="${positional[0]}"
+    if (( ${#positional[@]} > 1 )); then
+      includes+=("${positional[@]:1}")
+    fi
+  elif (( ${#positional[@]} > 0 )); then
+    includes+=("${positional[@]}")
+  fi
+
+  if [[ -z "${target}" ]]; then
+    echo "ERROR: Missing restore target directory." >&2
+    exit 1
+  fi
+
+  case "${overwrite}" in
+    always|if-changed|if-newer|never) ;;
+    *)
+      echo "ERROR: Invalid overwrite policy '${overwrite}'. Use always, if-changed, if-newer, or never." >&2
+      exit 1
+      ;;
+  esac
+
+  require_configured_repo
+  validate_snapshot_id "${snap}"
+
+  # Expand leading ~
+  if [[ "${target}" == "~" ]]; then
+    target="${HOME}"
+  elif [[ "${target}" == "~/"* ]]; then
+    target="${HOME}/${target:2}"
+  fi
+
+  if [[ -L "${target}" ]]; then
+    echo "ERROR: Refusing to restore into symlinked target '${target}'." >&2
+    exit 1
+  fi
+  if [[ -e "${target}" && ! -d "${target}" ]]; then
+    echo "ERROR: Restore target '${target}' exists and is not a directory." >&2
+    exit 1
+  fi
+  if [[ "${dry_run}" != "true" ]]; then
+    mkdir -p "${target}"
+    if [[ -L "${target}" || ! -d "${target}" ]]; then
+      echo "ERROR: Restore target '${target}' is not a valid directory." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ -n "${include_file_in}" ]]; then
+    if [[ -L "${include_file_in}" || ! -f "${include_file_in}" || ! -r "${include_file_in}" ]]; then
+      echo "ERROR: Include file '${include_file_in}' is missing, unreadable, or a symlink." >&2
+      exit 1
+    fi
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ -z "${line}" ]] && continue
+      includes+=("${line}")
+    done < "${include_file_in}"
+  fi
+
+  # Compute snap_spec (with optional :root stripping) and glob-escaped temp include file
+  local plan_out=""
+  plan_out="$(python3 - "${STATE_DIR}" "${snap}" "${root_path}" "${includes[@]}" <<'PY'
+import json, os, posixpath, sys, tempfile
+
+state_dir = sys.argv[1]
+snap = sys.argv[2]
+raw_root = sys.argv[3]
+raw_includes = sys.argv[4:]
+
+def norm_abs(p):
+    if not p.startswith("/"):
+        raise SystemExit(f"ERROR: Include/root path must be absolute (start with '/'): {p!r}")
+    if "\n" in p or "\r" in p or "\x00" in p:
+        raise SystemExit(f"ERROR: Invalid control character in path: {p!r}")
+    np = posixpath.normpath(p)
+    return "/" if not np.startswith("/") else np
+
+def escape_glob(p):
+    out = []
+    for ch in p:
+        if ch in "\\*?[]":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+includes = [norm_abs(p) for p in raw_includes]
+root = norm_abs(raw_root) if raw_root else ""
+
+snap_spec = snap
+final_includes = includes
+
+if root and root != "/":
+    if not includes:
+        snap_spec = f"{snap}:{root}"
+        final_includes = []
+    elif all(p == root or p.startswith(root + "/") for p in includes):
+        snap_spec = f"{snap}:{root}"
+        if any(p == root for p in includes):
+            final_includes = []
+        else:
+            final_includes = [p[len(root):] for p in includes]
+
+# Deduplicate while preserving order
+dedup = []
+seen = set()
+for p in final_includes:
+    if p not in seen:
+        seen.add(p)
+        dedup.append(p)
+
+tmp_file = ""
+if dedup:
+    fd, tmp_file = tempfile.mkstemp(prefix=".restore-include.", suffix=".txt", dir=state_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for p in dedup:
+                f.write(escape_glob(p) + "\n")
+        os.chmod(tmp_file, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_file)
+        except OSError:
+            pass
+        raise
+
+print(json.dumps({
+    "snapSpec": snap_spec,
+    "includeFile": tmp_file,
+    "includeCount": len(dedup),
+}))
+PY
+)"
+
+  local snap_spec tmp_include_file include_count
+  snap_spec="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["snapSpec"])' <<< "${plan_out}")"
+  tmp_include_file="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["includeFile"])' <<< "${plan_out}")"
+  include_count="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["includeCount"])' <<< "${plan_out}")"
+  if [[ -n "${tmp_include_file}" ]]; then
+    _TMP_FILES+=("${tmp_include_file}")
+  fi
+
+  cleanup_restore_tmp() {
+    if [[ -n "${tmp_include_file}" ]]; then
+      rm -f "${tmp_include_file}"
+    fi
+  }
+  trap cleanup_restore_tmp RETURN
+
+  local restic_args=(restore "${snap_spec}" --target "${target}" --overwrite "${overwrite}")
+  if [[ -n "${tmp_include_file}" ]]; then
+    restic_args+=(--include-file "${tmp_include_file}")
+  fi
+  if [[ "${dry_run}" == "true" ]]; then
+    restic_args+=(--dry-run)
+  fi
+  if [[ "${verify}" == "true" ]]; then
+    restic_args+=(--verify)
+  fi
+
+  if [[ "${json_mode}" != "true" ]]; then
+    log "Starting restore (snap=${snap_spec}, target=${target}, items=${include_count}, overwrite=${overwrite}, dry_run=${dry_run})"
+    local rc=0
+    restic "${restic_args[@]}" || rc=$?
+    if (( rc == 0 )); then
+      log "Restore complete (snap=${snap_spec}, target=${target}, dry_run=${dry_run})"
+      if [[ "${dry_run}" != "true" && "${NOTIFY_ON_SUCCESS}" == "true" ]]; then
+        notify normal "Restore complete" "Restored snapshot ${snap} to ${target}."
+      fi
+    else
+      log "ERROR: Restore failed (exit ${rc}, snap=${snap_spec}, target=${target})"
+      if [[ "${dry_run}" != "true" && "${NOTIFY_ON_ERROR}" == "true" ]]; then
+        notify critical "Restore failed" "Snapshot ${snap} restore exited with code ${rc}."
+      fi
+    fi
+    return "${rc}"
+  fi
+
+  restic_args+=(--json)
+  log_quiet "Starting restore (snap=${snap_spec}, target=${target}, items=${include_count}, overwrite=${overwrite}, dry_run=${dry_run}, json=true)"
+
+  local rc=0
+  local err_msg=""
+  local wrapper_out
+  make_tmp_file wrapper_out
+  python3 - "${snap}" "${target}" "${dry_run}" "${wrapper_out}" -- restic "${restic_args[@]}" <<'PY' || rc=$?
+import json, subprocess, sys, threading
+
+snap, target, dry_run_str, err_out_path = sys.argv[1:5]
+dry_run = (dry_run_str == "true")
+# sys.argv[5] == "--"
+cmd = sys.argv[6:]
+
+proc = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+
+stderr_chunks = []
+def read_stderr():
+    for line in proc.stderr:
+        stderr_chunks.append(line)
+
+t = threading.Thread(target=read_stderr, daemon=True)
+t.start()
+
+files_restored = 0
+total_files = 0
+bytes_restored = 0
+total_bytes = 0
+
+for line in proc.stdout:
+    line = line.rstrip("\r\n")
+    if not line:
+        continue
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+    try:
+        obj = json.loads(line)
+        mt = obj.get("message_type")
+        if mt in ("status", "summary"):
+            if "files_restored" in obj:
+                files_restored = int(obj.get("files_restored") or 0)
+            if "total_files" in obj:
+                total_files = int(obj.get("total_files") or 0)
+            if "bytes_restored" in obj:
+                bytes_restored = int(obj.get("bytes_restored") or 0)
+            if "total_bytes" in obj:
+                total_bytes = int(obj.get("total_bytes") or 0)
+    except Exception:
+        pass
+
+proc.wait()
+t.join(timeout=2)
+err_text = "".join(stderr_chunks).strip()
+err_tail = " ".join(err_text.splitlines()[-5:]).strip()
+
+with open(err_out_path, "w", encoding="utf-8") as f:
+    f.write(err_tail)
+
+if proc.returncode == 0:
+    result = {
+        "message_type": "result",
+        "ok": True,
+        "dryRun": dry_run,
+        "snapshot": snap,
+        "target": target,
+        "filesRestored": files_restored,
+        "totalFiles": total_files,
+        "bytesRestored": bytes_restored,
+        "totalBytes": total_bytes,
+    }
+else:
+    result = {
+        "message_type": "result",
+        "ok": False,
+        "dryRun": dry_run,
+        "snapshot": snap,
+        "target": target,
+        "error": err_tail or f"restic exited with code {proc.returncode}",
+    }
+
+sys.stdout.write(json.dumps(result) + "\n")
+sys.stdout.flush()
+raise SystemExit(proc.returncode)
+PY
+  err_msg="$(cat "${wrapper_out}" 2>/dev/null || true)"
+  rm -f "${wrapper_out}"
+
+  if (( rc == 0 )); then
+    log_quiet "Restore complete (snap=${snap_spec}, target=${target}, dry_run=${dry_run})"
+    if [[ "${dry_run}" != "true" && "${NOTIFY_ON_SUCCESS}" == "true" ]]; then
+      notify normal "Restore complete" "Restored snapshot ${snap} to ${target}."
+    fi
+  else
+    log_quiet "ERROR: Restore failed (exit ${rc}, snap=${snap_spec}, target=${target}): ${err_msg}"
+    if [[ "${dry_run}" != "true" && "${NOTIFY_ON_ERROR}" == "true" ]]; then
+      notify critical "Restore failed" "${err_msg:-Snapshot ${snap} restore exited with code ${rc}.}"
+    fi
+  fi
+
+  return "${rc}"
 }
 
 cmd_status() {
@@ -623,8 +1469,10 @@ Commands:
   init                            Initialize the encrypted restic repository on Google Drive
   backup [--dry-run]              Back up \$HOME (using excludes.txt) to Google Drive
   prune                           Apply retention policy and prune unused data
-  snapshots                       List recent snapshots
-  restore <snap> <dir> [paths...] Restore files from a snapshot into <dir>
+  snapshots [--json] [--latest N] List recent snapshots
+  ls <snap> [dir] [--json]        List immediate entries in a snapshot directory
+  find <snap> <query> [--dir D]   Search files/folders inside a snapshot
+  restore <snap> --target <dir>   Restore a full snapshot, folders, or files
   status [--json]                 Show current backup status
   schedule [preset] [HH:MM] [Day] View or change schedule (hourly|every-6h|daily|weekly|manual)
   log                             Show the last 100 lines of the backup log
@@ -640,6 +1488,8 @@ case "${cmd}" in
   backup)    cmd_backup "$@" ;;
   prune)     cmd_prune "$@" ;;
   snapshots) cmd_snapshots "$@" ;;
+  ls)        cmd_ls "$@" ;;
+  find)      cmd_find "$@" ;;
   restore)   cmd_restore "$@" ;;
   status)    cmd_status "$@" ;;
   schedule)  cmd_schedule "$@" ;;
