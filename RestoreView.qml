@@ -1261,7 +1261,7 @@ ColumnLayout {
 
             Text {
                 textFormat: Text.PlainText
-                text: "Extracts into this folder without modifying existing files."
+                text: "Extracts into this folder without overwriting existing files."
                 color: root.mutedForeground
                 font.family: root.fontFamily
                 font.pixelSize: 9

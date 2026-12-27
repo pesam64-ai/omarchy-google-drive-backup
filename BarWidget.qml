@@ -303,7 +303,7 @@ Panel {
         var target = root.restoreDestMode === "original"
             ? (rootPath || String(root.statusData.backupRoot || "/"))
             : String(root.restoreTargetPath || "").trim();
-        var overwrite = root.restoreDestMode === "original" ? root.restoreOverwrite : "always";
+        var overwrite = root.restoreDestMode === "original" ? root.restoreOverwrite : "never";
 
         var args = ["restore", snapId, "--target", target, "--overwrite", overwrite, "--json"];
         if (isDryRun) args.push("--dry-run");

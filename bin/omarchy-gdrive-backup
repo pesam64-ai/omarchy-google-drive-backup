@@ -980,7 +980,7 @@ print("*" + "".join(escaped) + "*")
 ' "${query}")"
 
   exec python3 - "${snap}" "${pattern}" "${dir_prefix}" "${query}" "${limit}" "${json_mode}" <<'PY'
-import collections, json, os, posixpath, re, select, signal, subprocess, sys, threading
+import codecs, collections, json, os, posixpath, re, select, signal, subprocess, sys, threading
 
 MAX_STREAM_BYTES = 16 * 1024 * 1024
 MAX_BUFFER_BYTES = 2 * 1024 * 1024
@@ -1045,6 +1045,7 @@ t = threading.Thread(target=drain_stderr, daemon=True)
 t.start()
 
 decoder = json.JSONDecoder()
+utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
 snap_short = ""
 entries = []
 seen = set()
@@ -1143,13 +1144,17 @@ try:
         if total_bytes > MAX_STREAM_BYTES:
             truncated = True
             break
-        buf += chunk.decode("utf-8", "replace")
+        buf += utf8_decoder.decode(chunk, final=False)
         parse_buffer()
         if len(buf) > MAX_BUFFER_BYTES:
             truncated = True
             break
-    if not cancelled[0] and not truncated and buf:
-        parse_buffer()
+    if not cancelled[0] and not truncated:
+        tail = utf8_decoder.decode(b"", final=True)
+        if tail:
+            buf += tail
+        if buf:
+            parse_buffer()
 finally:
     if cancelled[0] or truncated or proc.poll() is None:
         stop_group(proc)
