@@ -359,16 +359,20 @@ cmd_backup() {
   fi
 
   check_deps
-  if ! remote_configured; then
+  if [[ "${RESTIC_REPOSITORY}" == rclone:* ]] && ! remote_configured; then
     write_status state error lastError "rclone remote '${RCLONE_REMOTE}:' is not configured"
-    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "rclone remote '${RCLONE_REMOTE}:' is not configured."
+    if [[ "${NOTIFY_ON_ERROR}" == "true" ]]; then
+      notify critical "Backup failed" "rclone remote '${RCLONE_REMOTE}:' is not configured."
+    fi
     exit 1
   fi
   if ! validate_password_file; then
     local pw_err
     pw_err="$(validate_password_file 2>&1 || true)"
     write_status state error lastError "${pw_err:-Invalid restic password file at ${RESTIC_PASSWORD_FILE}}"
-    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "${pw_err:-Invalid restic password file.}"
+    if [[ "${NOTIFY_ON_ERROR}" == "true" ]]; then
+      notify critical "Backup failed" "${pw_err:-Invalid restic password file.}"
+    fi
     exit 1
   fi
 
@@ -376,7 +380,9 @@ cmd_backup() {
     local ex_err="Exclusions file missing or unreadable at ${EXCLUDES_FILE:-<unset>}; aborting to avoid backing up excluded data."
     log "ERROR: ${ex_err}"
     write_status state error lastError "${ex_err}"
-    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "${ex_err}"
+    if [[ "${NOTIFY_ON_ERROR}" == "true" ]]; then
+      notify critical "Backup failed" "${ex_err}"
+    fi
     exit 1
   fi
 
@@ -400,7 +406,7 @@ cmd_backup() {
   fi
 
   local json_out err_log summary_line rc=0
-  err_log="$(mktemp)"
+  make_tmp_file err_log
   json_out="$(restic "${restic_args[@]}" 2>"${err_log}")" || rc=$?
 
   local end_ts duration
@@ -413,7 +419,9 @@ cmd_backup() {
     rm -f "${err_log}"
     log "ERROR: Backup failed (exit ${rc}): ${err_msg}"
     write_status state error lastDurationSec "${duration}" lastError "${err_msg:-restic exited with code ${rc}}"
-    [[ "${NOTIFY_ON_ERROR}" == "true" ]] && notify critical "Backup failed" "${err_msg:-restic exited with code ${rc}}"
+    if [[ "${NOTIFY_ON_ERROR}" == "true" ]]; then
+      notify critical "Backup failed" "${err_msg:-restic exited with code ${rc}}"
+    fi
     exit "${rc}"
   fi
   rm -f "${err_log}"
@@ -435,7 +443,9 @@ print(s.get("snapshot_id") or "", s.get("files_new", 0), s.get("files_changed", 
       success_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
       log "Backup complete in ${duration}s (snapshot=${snap_short}, new=${files_new}, changed=${files_changed}, bytes_added=${bytes_added})"
       write_status state ok lastSuccess "${success_iso}" lastDurationSec "${duration}" snapshotId "${snap_short}" filesNew "${files_new}" filesChanged "${files_changed}" bytesAdded "${bytes_added}" dryRun __FALSE__ lastError __NULL__
-      [[ "${NOTIFY_ON_SUCCESS}" == "true" ]] && notify normal "Backup complete" "Snapshot ${snap_short} finished in ${duration}s."
+      if [[ "${NOTIFY_ON_SUCCESS}" == "true" ]]; then
+        notify normal "Backup complete" "Snapshot ${snap_short} finished in ${duration}s."
+      fi
     fi
   else
     log "Backup finished in ${duration}s."

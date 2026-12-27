@@ -60,6 +60,11 @@ It backs up **`$HOME`** by default using a curated [excludes.txt](config/exclude
 
 rclone's shared Google Drive client is rate-limited. When running `rclone config`, create your own free **Desktop app** OAuth client ID in [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API** enabled, and paste your `client_id` and `client_secret` when prompted.
 
+> **Avoid 7-day token expiry (`invalid_grant`):** Google automatically revokes OAuth refresh tokens after 7 days while an app's publishing status is **Testing**. In Google Cloud Console under **OAuth consent screen / Audience**, click **Publish App** to switch to **In production** (for personal use, no Google verification review is required — just click **Advanced → Continue** once when authorizing). If a token has already expired, refresh it with:
+> ```bash
+> rclone config reconnect gdrive:
+> ```
+
 ## Restoring Files & Snapshots
 
 Click **Restore…** in the bar widget to browse and restore directly from the panel:
