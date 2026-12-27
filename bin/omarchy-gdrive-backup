@@ -481,27 +481,95 @@ cmd_snapshots() {
     return 0
   fi
 
-  local out_file err_file rc=0
-  make_tmp_file out_file
-  make_tmp_file err_file
-  restic snapshots --no-lock --json --latest "${latest}" >"${out_file}" 2>"${err_file}" || rc=$?
-  if (( rc != 0 )); then
-    cat "${err_file}" >&2
-    rm -f "${out_file}" "${err_file}"
-    exit "${rc}"
-  fi
+  exec python3 - "${latest}" <<'PY'
+import collections, json, os, signal, subprocess, sys, threading
 
-  python3 - "${out_file}" <<'PY'
-import json, sys
+MAX_STREAM_BYTES = 4 * 1024 * 1024
+MAX_ERR_LINES = 20
+MAX_ERR_LINE = 512
 
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    raw = f.read().strip()
+latest = sys.argv[1]
+cmd = ["restic", "snapshots", "--no-lock", "--json", "--latest", latest]
+cancelled = [False]
+proc_ref = [None]
 
-if not raw:
-    items = []
-else:
-    parsed = json.loads(raw)
-    items = parsed if isinstance(parsed, list) else []
+def kill_group(proc, sig):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+def stop_group(proc):
+    if proc is None:
+        return
+    kill_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        kill_group(proc, signal.SIGKILL)
+        proc.wait()
+    kill_group(proc, signal.SIGKILL)
+
+def on_signal(signum, frame):
+    cancelled[0] = True
+    kill_group(proc_ref[0], signal.SIGTERM)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+proc = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+proc_ref[0] = proc
+
+err_lines = collections.deque(maxlen=MAX_ERR_LINES)
+def drain_stderr():
+    try:
+        for raw_line in proc.stderr:
+            err_lines.append(raw_line[:MAX_ERR_LINE].decode("utf-8", "replace").rstrip())
+    except Exception:
+        pass
+
+t = threading.Thread(target=drain_stderr, daemon=True)
+t.start()
+
+chunks = []
+total_read = 0
+overflow = False
+try:
+    while not cancelled[0]:
+        chunk = proc.stdout.read(65536)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > MAX_STREAM_BYTES:
+            overflow = True
+            break
+        chunks.append(chunk)
+finally:
+    if cancelled[0] or overflow or proc.poll() is None:
+        stop_group(proc)
+    t.join(timeout=2)
+
+if cancelled[0]:
+    raise SystemExit(143)
+if overflow:
+    sys.stderr.write("ERROR: snapshots JSON output exceeded size limit.\n")
+    raise SystemExit(1)
+if proc.returncode != 0:
+    msg = "\n".join(err_lines).strip()
+    if msg:
+        sys.stderr.write(msg + "\n")
+    raise SystemExit(proc.returncode)
+
+raw = b"".join(chunks).decode("utf-8", "replace").strip()
+parsed = json.loads(raw) if raw else []
+items = parsed if isinstance(parsed, list) else []
 
 out = []
 for s in items:
@@ -524,7 +592,6 @@ for s in items:
 out.sort(key=lambda x: x.get("time", ""), reverse=True)
 print(json.dumps(out))
 PY
-  rm -f "${out_file}" "${err_file}"
 }
 
 cmd_ls() {
@@ -578,35 +645,74 @@ cmd_ls() {
   validate_snapshot_id "${snap}"
 
   if [[ -z "${dir}" ]]; then
-    local snap_json_args=(snapshots --no-lock --json)
-    if [[ "${snap}" == "latest" ]]; then
-      snap_json_args+=(--latest 1)
-    else
-      snap_json_args+=(-- "${snap}")
-    fi
-    local snap_meta_out snap_meta_err rc=0
-    make_tmp_file snap_meta_out
-    make_tmp_file snap_meta_err
-    restic "${snap_json_args[@]}" >"${snap_meta_out}" 2>"${snap_meta_err}" || rc=$?
-    if (( rc != 0 )); then
-      cat "${snap_meta_err}" >&2
-      rm -f "${snap_meta_out}" "${snap_meta_err}"
-      exit "${rc}"
-    fi
-    dir="$(python3 - "${snap_meta_out}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    raw = f.read().strip()
-data = json.loads(raw) if raw else []
-if isinstance(data, list) and data:
-    paths = data[-1].get("paths") or []
-    if paths:
-        print(paths[0])
-        raise SystemExit(0)
+    dir="$(python3 - "${snap}" <<'PY'
+import collections, json, os, signal, subprocess, sys, threading
+
+snap = sys.argv[1]
+cmd = ["restic", "snapshots", "--no-lock", "--json"]
+if snap == "latest":
+    cmd.extend(["--latest", "1"])
+else:
+    cmd.extend(["--", snap])
+
+MAX_BYTES = 1024 * 1024
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+err_lines = collections.deque(maxlen=20)
+def drain():
+    try:
+        for line in proc.stderr:
+            err_lines.append(line[:512].decode("utf-8", "replace").rstrip())
+    except Exception:
+        pass
+t = threading.Thread(target=drain, daemon=True)
+t.start()
+
+chunks = []
+total = 0
+overflow = False
+try:
+    while True:
+        c = proc.stdout.read(65536)
+        if not c:
+            break
+        total += len(c)
+        if total > MAX_BYTES:
+            overflow = True
+            break
+        chunks.append(c)
+finally:
+    if overflow or proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+    t.join(timeout=2)
+
+if not overflow and proc.returncode != 0:
+    msg = "\n".join(err_lines).strip()
+    if msg:
+        sys.stderr.write(msg + "\n")
+    raise SystemExit(proc.returncode)
+
+if not overflow:
+    raw = b"".join(chunks).decode("utf-8", "replace").strip()
+    data = json.loads(raw) if raw else []
+    if isinstance(data, list) and data:
+        paths = data[-1].get("paths") or []
+        if paths:
+            print(paths[0])
+            raise SystemExit(0)
 print("/")
 PY
 )"
-    rm -f "${snap_meta_out}" "${snap_meta_err}"
   fi
 
   if [[ "${dir}" != /* ]]; then
@@ -620,76 +726,173 @@ PY
     return 0
   fi
 
-  local out_file err_file rc=0
-  make_tmp_file out_file
-  make_tmp_file err_file
-  restic ls --no-lock --json -- "${snap}" "${dir}" >"${out_file}" 2>"${err_file}" || rc=$?
-  if (( rc != 0 )); then
-    cat "${err_file}" >&2
-    rm -f "${out_file}" "${err_file}"
-    exit "${rc}"
-  fi
+  exec python3 - "${snap}" "${dir}" "${limit}" <<'PY'
+import collections, json, os, posixpath, select, signal, subprocess, sys, threading
 
-  python3 - "${out_file}" "${dir}" "${limit}" <<'PY'
-import json, os, posixpath, sys
+MAX_LINE_BYTES = 1024 * 1024
+MAX_STREAM_BYTES = 16 * 1024 * 1024
+MAX_ERR_LINES = 20
+MAX_ERR_LINE = 512
 
-out_path, raw_dir, limit_str = sys.argv[1:4]
+snap, raw_dir, limit_str = sys.argv[1:4]
 limit = int(limit_str)
 norm_dir = posixpath.normpath(raw_dir)
 if not norm_dir.startswith("/"):
     norm_dir = "/" + norm_dir
 
+cancelled = [False]
+proc_ref = [None]
+
+def kill_group(proc, sig):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+def stop_group(proc):
+    if proc is None:
+        return
+    kill_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        kill_group(proc, signal.SIGKILL)
+        proc.wait()
+    kill_group(proc, signal.SIGKILL)
+
+def on_signal(signum, frame):
+    cancelled[0] = True
+    kill_group(proc_ref[0], signal.SIGTERM)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+cmd = ["restic", "ls", "--no-lock", "--json", "--", snap, norm_dir]
+proc = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+proc_ref[0] = proc
+
+err_lines = collections.deque(maxlen=MAX_ERR_LINES)
+def drain_stderr():
+    try:
+        for raw_line in proc.stderr:
+            err_lines.append(raw_line[:MAX_ERR_LINE].decode("utf-8", "replace").rstrip())
+    except Exception:
+        pass
+
+t = threading.Thread(target=drain_stderr, daemon=True)
+t.start()
+
 short_id = ""
 root_paths = []
 entries = []
 seen = set()
+truncated = False
+total_bytes = 0
+fd = proc.stdout.fileno()
+buf = b""
+eof = False
 
-with open(out_path, "r", encoding="utf-8") as f:
-    for line in f:
-        line = line.strip()
-        if not line:
-            continue
+def process_line(raw_line):
+    global short_id, root_paths, truncated
+    line = raw_line.strip()
+    if not line:
+        return False
+    try:
+        obj = json.loads(line)
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    mtype = obj.get("message_type") or obj.get("struct_type") or ""
+    if mtype == "snapshot":
+        short_id = obj.get("short_id") or (obj.get("id") or "")[:8]
+        root_paths = obj.get("paths") or []
+    elif mtype == "node":
+        np = obj.get("path") or ""
+        if not np:
+            return False
+        np_norm = posixpath.normpath(np)
+        if np_norm == norm_dir:
+            return False
+        if posixpath.dirname(np_norm) != norm_dir:
+            return False
+        if np_norm in seen:
+            return False
+        if len(entries) >= limit:
+            truncated = True
+            return True
+        seen.add(np_norm)
+        entries.append({
+            "name": obj.get("name") or posixpath.basename(np_norm),
+            "path": np_norm,
+            "type": obj.get("type") or "file",
+            "size": int(obj.get("size") or 0),
+            "mtime": obj.get("mtime") or "",
+        })
+    return False
+
+try:
+    while not cancelled[0] and not truncated:
         try:
-            obj = json.loads(line)
-        except Exception:
+            rlist, _, _ = select.select([fd], [], [], 0.1)
+        except InterruptedError:
             continue
-        mtype = obj.get("message_type") or obj.get("struct_type") or ""
-        if mtype == "snapshot":
-            short_id = obj.get("short_id") or (obj.get("id") or "")[:8]
-            root_paths = obj.get("paths") or []
-        elif mtype == "node":
-            np = obj.get("path") or ""
-            if not np:
-                continue
-            np_norm = posixpath.normpath(np)
-            if np_norm == norm_dir:
-                continue
-            if posixpath.dirname(np_norm) != norm_dir:
-                continue
-            if np_norm in seen:
-                continue
-            seen.add(np_norm)
-            entries.append({
-                "name": obj.get("name") or posixpath.basename(np_norm),
-                "path": np_norm,
-                "type": obj.get("type") or "file",
-                "size": int(obj.get("size") or 0),
-                "mtime": obj.get("mtime") or "",
-            })
+        if not rlist:
+            if proc.poll() is not None and not buf:
+                break
+            continue
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            eof = True
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_STREAM_BYTES:
+            truncated = True
+            break
+        buf += chunk
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                if len(buf) > MAX_LINE_BYTES:
+                    # Drop oversized single line while staying bounded
+                    buf = b""
+                break
+            line = buf[:nl]
+            buf = buf[nl + 1:]
+            if process_line(line):
+                break
+    if not cancelled[0] and not truncated and buf:
+        process_line(buf)
+finally:
+    if cancelled[0] or truncated or proc.poll() is None:
+        stop_group(proc)
+    t.join(timeout=2)
+
+if cancelled[0]:
+    raise SystemExit(143)
+if not truncated and proc.returncode != 0:
+    msg = "\n".join(err_lines).strip()
+    if msg:
+        sys.stderr.write(msg + "\n")
+    raise SystemExit(proc.returncode)
 
 entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["name"].lower(), e["name"]))
-total_count = len(entries)
-truncated = total_count > limit
 print(json.dumps({
     "snapshot": short_id,
     "rootPaths": root_paths,
     "dir": norm_dir,
-    "totalCount": total_count,
+    "totalCount": len(entries),
     "truncated": truncated,
-    "entries": entries[:limit],
+    "entries": entries,
 }))
 PY
-  rm -f "${out_file}" "${err_file}"
 }
 
 cmd_find() {
@@ -776,20 +979,15 @@ for ch in q:
 print("*" + "".join(escaped) + "*")
 ' "${query}")"
 
-  local out_file err_file rc=0
-  make_tmp_file out_file
-  make_tmp_file err_file
-  restic find --no-lock --json -i -s "${snap}" -- "${pattern}" >"${out_file}" 2>"${err_file}" || rc=$?
-  if (( rc != 0 )); then
-    cat "${err_file}" >&2
-    rm -f "${out_file}" "${err_file}"
-    exit "${rc}"
-  fi
+  exec python3 - "${snap}" "${pattern}" "${dir_prefix}" "${query}" "${limit}" "${json_mode}" <<'PY'
+import collections, json, os, posixpath, re, select, signal, subprocess, sys, threading
 
-  python3 - "${out_file}" "${dir_prefix}" "${query}" "${limit}" "${json_mode}" <<'PY'
-import json, posixpath, sys
+MAX_STREAM_BYTES = 16 * 1024 * 1024
+MAX_BUFFER_BYTES = 2 * 1024 * 1024
+MAX_ERR_LINES = 20
+MAX_ERR_LINE = 512
 
-out_path, dir_prefix, query, limit_str, json_mode = sys.argv[1:6]
+snap, pattern, dir_prefix, query, limit_str, json_mode = sys.argv[1:7]
 limit = int(limit_str)
 norm_prefix = ""
 if dir_prefix:
@@ -797,60 +995,189 @@ if dir_prefix:
     if not norm_prefix.startswith("/"):
         norm_prefix = "/" + norm_prefix
 
-with open(out_path, "r", encoding="utf-8") as f:
-    raw = f.read().strip()
+cancelled = [False]
+proc_ref = [None]
 
-blocks = json.loads(raw) if raw else []
-if not isinstance(blocks, list):
-    blocks = []
+def kill_group(proc, sig):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
+def stop_group(proc):
+    if proc is None:
+        return
+    kill_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        kill_group(proc, signal.SIGKILL)
+        proc.wait()
+    kill_group(proc, signal.SIGKILL)
+
+def on_signal(signum, frame):
+    cancelled[0] = True
+    kill_group(proc_ref[0], signal.SIGTERM)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+cmd = ["restic", "find", "--no-lock", "--json", "-i", "-s", snap, "--", pattern]
+proc = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+proc_ref[0] = proc
+
+err_lines = collections.deque(maxlen=MAX_ERR_LINES)
+def drain_stderr():
+    try:
+        for raw_line in proc.stderr:
+            err_lines.append(raw_line[:MAX_ERR_LINE].decode("utf-8", "replace").rstrip())
+    except Exception:
+        pass
+
+t = threading.Thread(target=drain_stderr, daemon=True)
+t.start()
+
+decoder = json.JSONDecoder()
 snap_short = ""
 entries = []
 seen = set()
+truncated = False
+total_bytes = 0
+fd = proc.stdout.fileno()
+buf = ""
+in_matches = False
+eof = False
+snap_re = re.compile(r'"snapshot"\s*:\s*"([0-9a-fA-F]{4,64})"')
+matches_re = re.compile(r'"matches"\s*:\s*(\[|null)')
 
-for block in blocks:
-    if not isinstance(block, dict):
-        continue
-    if not snap_short:
-        sid = block.get("snapshot") or ""
-        snap_short = sid[:8]
-    for m in (block.get("matches") or []):
-        mp = m.get("path") or ""
-        if not mp:
-            continue
-        mp_norm = posixpath.normpath(mp)
-        if norm_prefix and norm_prefix != "/":
-            if mp_norm != norm_prefix and not mp_norm.startswith(norm_prefix + "/"):
+def handle_match(m):
+    global truncated
+    if not isinstance(m, dict):
+        return False
+    mp = m.get("path") or ""
+    if not mp:
+        return False
+    mp_norm = posixpath.normpath(mp)
+    if norm_prefix and norm_prefix != "/":
+        if mp_norm != norm_prefix and not mp_norm.startswith(norm_prefix + "/"):
+            return False
+    if mp_norm in seen:
+        return False
+    if len(entries) >= limit:
+        truncated = True
+        return True
+    seen.add(mp_norm)
+    entries.append({
+        "name": posixpath.basename(mp_norm) or mp_norm,
+        "path": mp_norm,
+        "type": m.get("type") or "file",
+        "size": int(m.get("size") or 0),
+        "mtime": m.get("mtime") or "",
+    })
+    return False
+
+def parse_buffer():
+    global buf, in_matches, snap_short, truncated
+    pos = 0
+    while pos < len(buf) and not truncated:
+        if not in_matches:
+            if not snap_short:
+                sm = snap_re.search(buf, pos)
+                if sm:
+                    snap_short = sm.group(1)[:8]
+            mm = matches_re.search(buf, pos)
+            if not mm:
+                # Keep a small tail so split tokens across chunks still match
+                if len(buf) - pos > 256:
+                    pos = len(buf) - 256
+                break
+            if mm.group(1) == "[":
+                in_matches = True
+            pos = mm.end()
+        else:
+            # Skip whitespace and commas
+            while pos < len(buf) and buf[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(buf):
+                break
+            ch = buf[pos]
+            if ch == "]":
+                in_matches = False
+                pos += 1
                 continue
-        if mp_norm in seen:
+            if ch != "{":
+                pos += 1
+                continue
+            try:
+                obj, end_pos = decoder.raw_decode(buf, pos)
+            except json.JSONDecodeError:
+                # Incomplete JSON object; wait for more bytes
+                break
+            pos = end_pos
+            if handle_match(obj):
+                break
+    buf = buf[pos:]
+
+try:
+    while not cancelled[0] and not truncated:
+        try:
+            rlist, _, _ = select.select([fd], [], [], 0.1)
+        except InterruptedError:
             continue
-        seen.add(mp_norm)
-        entries.append({
-            "name": posixpath.basename(mp_norm) or mp_norm,
-            "path": mp_norm,
-            "type": m.get("type") or "file",
-            "size": int(m.get("size") or 0),
-            "mtime": m.get("mtime") or "",
-        })
+        if not rlist:
+            if proc.poll() is not None:
+                break
+            continue
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            eof = True
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_STREAM_BYTES:
+            truncated = True
+            break
+        buf += chunk.decode("utf-8", "replace")
+        parse_buffer()
+        if len(buf) > MAX_BUFFER_BYTES:
+            truncated = True
+            break
+    if not cancelled[0] and not truncated and buf:
+        parse_buffer()
+finally:
+    if cancelled[0] or truncated or proc.poll() is None:
+        stop_group(proc)
+    t.join(timeout=2)
+
+if cancelled[0]:
+    raise SystemExit(143)
+if not truncated and proc.returncode != 0:
+    msg = "\n".join(err_lines).strip()
+    if msg:
+        sys.stderr.write(msg + "\n")
+    raise SystemExit(proc.returncode)
 
 entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["path"].lower(), e["path"]))
-total_count = len(entries)
-truncated = total_count > limit
 
 if json_mode != "true":
-    for e in entries[:limit]:
+    for e in entries:
         print(e["path"])
 else:
     print(json.dumps({
         "snapshot": snap_short,
         "dir": norm_prefix or "/",
         "query": query,
-        "totalCount": total_count,
+        "totalCount": len(entries),
         "truncated": truncated,
-        "entries": entries[:limit],
+        "entries": entries,
     }))
 PY
-  rm -f "${out_file}" "${err_file}"
 }
 
 cmd_restore() {
@@ -1106,68 +1433,139 @@ PY
     restic_args+=(--verify)
   fi
 
-  if [[ "${json_mode}" != "true" ]]; then
+  if [[ "${json_mode}" == "true" ]]; then
+    restic_args+=(--json)
+    log_quiet "Starting restore (snap=${snap_spec}, target=${target}, items=${include_count}, overwrite=${overwrite}, dry_run=${dry_run}, json=true)"
+  else
     log "Starting restore (snap=${snap_spec}, target=${target}, items=${include_count}, overwrite=${overwrite}, dry_run=${dry_run})"
-    local rc=0
-    restic "${restic_args[@]}" || rc=$?
-    if (( rc == 0 )); then
-      log "Restore complete (snap=${snap_spec}, target=${target}, dry_run=${dry_run})"
-      if [[ "${dry_run}" != "true" && "${NOTIFY_ON_SUCCESS}" == "true" ]]; then
-        notify normal "Restore complete" "Restored snapshot ${snap} to ${target}."
-      fi
-    else
-      log "ERROR: Restore failed (exit ${rc}, snap=${snap_spec}, target=${target})"
-      if [[ "${dry_run}" != "true" && "${NOTIFY_ON_ERROR}" == "true" ]]; then
-        notify critical "Restore failed" "Snapshot ${snap} restore exited with code ${rc}."
-      fi
-    fi
-    return "${rc}"
   fi
 
-  restic_args+=(--json)
-  log_quiet "Starting restore (snap=${snap_spec}, target=${target}, items=${include_count}, overwrite=${overwrite}, dry_run=${dry_run}, json=true)"
+  # Replace bash with Python so SIGTERM/SIGINT reaches the supervisor directly
+  # and stops + awaits the entire restic process group before exiting.
+  exec python3 - "${snap}" "${snap_spec}" "${target}" "${overwrite}" "${dry_run}" "${json_mode}" "${tmp_include_file}" "${LOG_FILE}" "${NOTIFY_ON_SUCCESS}" "${NOTIFY_ON_ERROR}" -- restic "${restic_args[@]}" <<'PY'
+import collections, json, os, select, shutil, signal, subprocess, sys, threading
+from datetime import datetime
 
-  local rc=0
-  local err_msg=""
-  local wrapper_out
-  make_tmp_file wrapper_out
-  python3 - "${snap}" "${target}" "${dry_run}" "${wrapper_out}" -- restic "${restic_args[@]}" <<'PY' || rc=$?
-import json, subprocess, sys, threading
+(
+    snap,
+    snap_spec,
+    target,
+    overwrite,
+    dry_run_str,
+    json_mode_str,
+    tmp_include_file,
+    log_file,
+    notify_success_str,
+    notify_error_str,
+) = sys.argv[1:11]
+# sys.argv[11] == "--"
+cmd = sys.argv[12:]
 
-snap, target, dry_run_str, err_out_path = sys.argv[1:5]
 dry_run = (dry_run_str == "true")
-# sys.argv[5] == "--"
-cmd = sys.argv[6:]
+json_mode = (json_mode_str == "true")
+notify_success = (notify_success_str == "true")
+notify_error = (notify_error_str == "true")
 
-proc = subprocess.Popen(
-    cmd,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-    bufsize=1,
-)
+MAX_ERR_LINES = 20
+MAX_ERR_LINE = 512
 
-stderr_chunks = []
-def read_stderr():
-    for line in proc.stderr:
-        stderr_chunks.append(line)
+def log_line(msg):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}\n"
+    try:
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+    if not json_mode:
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except OSError:
+            pass
 
-t = threading.Thread(target=read_stderr, daemon=True)
-t.start()
+def notify(urgency, title, body):
+    if shutil.which("notify-send"):
+        try:
+            subprocess.run(
+                ["notify-send", "-a", "Omarchy Backup", "-u", urgency, title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError:
+            pass
+
+cancel_sig = [0]
+proc_ref = [None]
+
+def kill_group(proc, sig):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+def stop_and_await_group(proc):
+    if proc is None:
+        return
+    kill_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        kill_group(proc, signal.SIGKILL)
+        proc.wait()
+    # Ensure no descendant (e.g. rclone) remains alive in the group
+    kill_group(proc, signal.SIGKILL)
+
+def on_signal(signum, frame):
+    if cancel_sig[0] == 0:
+        cancel_sig[0] = signum
+    kill_group(proc_ref[0], signal.SIGTERM)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+popen_kwargs = {"start_new_session": True}
+if json_mode:
+    popen_kwargs["stdout"] = subprocess.PIPE
+    popen_kwargs["stderr"] = subprocess.PIPE
+
+proc = subprocess.Popen(cmd, **popen_kwargs)
+proc_ref[0] = proc
+
+err_lines = collections.deque(maxlen=MAX_ERR_LINES)
+t = None
+if json_mode:
+    def drain_stderr():
+        try:
+            for raw_line in proc.stderr:
+                err_lines.append(raw_line[:MAX_ERR_LINE].decode("utf-8", "replace").rstrip())
+        except Exception:
+            pass
+    t = threading.Thread(target=drain_stderr, daemon=True)
+    t.start()
 
 files_restored = 0
 total_files = 0
 bytes_restored = 0
 total_bytes = 0
+broken_pipe = False
 
-for line in proc.stdout:
-    line = line.rstrip("\r\n")
-    if not line:
-        continue
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+def handle_json_line(raw_line):
+    global files_restored, total_files, bytes_restored, total_bytes, broken_pipe
+    text = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+    if not text:
+        return
     try:
-        obj = json.loads(line)
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        broken_pipe = True
+        return
+    try:
+        obj = json.loads(text)
         mt = obj.get("message_type")
         if mt in ("status", "summary"):
             if "files_restored" in obj:
@@ -1181,56 +1579,115 @@ for line in proc.stdout:
     except Exception:
         pass
 
-proc.wait()
-t.join(timeout=2)
-err_text = "".join(stderr_chunks).strip()
-err_tail = " ".join(err_text.splitlines()[-5:]).strip()
+try:
+    if json_mode:
+        fd = proc.stdout.fileno()
+        buf = b""
+        while cancel_sig[0] == 0 and not broken_pipe:
+            try:
+                rlist, _, _ = select.select([fd], [], [], 0.1)
+            except InterruptedError:
+                continue
+            if not rlist:
+                if proc.poll() is not None and not buf:
+                    break
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                line = buf[:nl]
+                buf = buf[nl + 1:]
+                handle_json_line(line)
+                if broken_pipe:
+                    break
+        if cancel_sig[0] == 0 and not broken_pipe and buf:
+            handle_json_line(buf)
+    else:
+        while cancel_sig[0] == 0:
+            try:
+                rc_poll = proc.wait(timeout=0.2)
+                if rc_poll is not None:
+                    break
+            except subprocess.TimeoutExpired:
+                continue
+            except InterruptedError:
+                continue
+finally:
+    if cancel_sig[0] != 0 or broken_pipe or proc.poll() is None:
+        stop_and_await_group(proc)
+    if t is not None:
+        t.join(timeout=2)
+    if tmp_include_file:
+        try:
+            os.unlink(tmp_include_file)
+        except OSError:
+            pass
 
-with open(err_out_path, "w", encoding="utf-8") as f:
-    f.write(err_tail)
+err_tail = " ".join(list(err_lines)[-5:]).strip()
 
-if proc.returncode == 0:
-    result = {
-        "message_type": "result",
-        "ok": True,
-        "dryRun": dry_run,
-        "snapshot": snap,
-        "target": target,
-        "filesRestored": files_restored,
-        "totalFiles": total_files,
-        "bytesRestored": bytes_restored,
-        "totalBytes": total_bytes,
-    }
+if cancel_sig[0] != 0:
+    log_line(f"Restore cancelled (signal {cancel_sig[0]}, snap={snap_spec}, target={target})")
+    if json_mode and not broken_pipe:
+        try:
+            sys.stdout.write(json.dumps({
+                "message_type": "result",
+                "ok": False,
+                "cancelled": True,
+                "dryRun": dry_run,
+                "snapshot": snap,
+                "target": target,
+                "error": "Restore cancelled.",
+            }) + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            pass
+    raise SystemExit(128 + cancel_sig[0])
+
+rc = proc.returncode if proc.returncode is not None else 1
+
+if broken_pipe:
+    log_line(f"Restore stopped due to closed output pipe (snap={snap_spec}, target={target})")
+    raise SystemExit(rc or 1)
+
+if rc == 0:
+    log_line(f"Restore complete (snap={snap_spec}, target={target}, dry_run={dry_run})")
+    if not dry_run and notify_success:
+        notify("normal", "Restore complete", f"Restored snapshot {snap} to {target}.")
+    if json_mode:
+        sys.stdout.write(json.dumps({
+            "message_type": "result",
+            "ok": True,
+            "dryRun": dry_run,
+            "snapshot": snap,
+            "target": target,
+            "filesRestored": files_restored,
+            "totalFiles": total_files,
+            "bytesRestored": bytes_restored,
+            "totalBytes": total_bytes,
+        }) + "\n")
+        sys.stdout.flush()
 else:
-    result = {
-        "message_type": "result",
-        "ok": False,
-        "dryRun": dry_run,
-        "snapshot": snap,
-        "target": target,
-        "error": err_tail or f"restic exited with code {proc.returncode}",
-    }
+    log_line(f"ERROR: Restore failed (exit {rc}, snap={snap_spec}, target={target}): {err_tail}")
+    if not dry_run and notify_error:
+        notify("critical", "Restore failed", err_tail or f"Snapshot {snap} restore exited with code {rc}.")
+    if json_mode:
+        sys.stdout.write(json.dumps({
+            "message_type": "result",
+            "ok": False,
+            "dryRun": dry_run,
+            "snapshot": snap,
+            "target": target,
+            "error": err_tail or f"restic exited with code {rc}",
+        }) + "\n")
+        sys.stdout.flush()
 
-sys.stdout.write(json.dumps(result) + "\n")
-sys.stdout.flush()
-raise SystemExit(proc.returncode)
+raise SystemExit(rc)
 PY
-  err_msg="$(cat "${wrapper_out}" 2>/dev/null || true)"
-  rm -f "${wrapper_out}"
-
-  if (( rc == 0 )); then
-    log_quiet "Restore complete (snap=${snap_spec}, target=${target}, dry_run=${dry_run})"
-    if [[ "${dry_run}" != "true" && "${NOTIFY_ON_SUCCESS}" == "true" ]]; then
-      notify normal "Restore complete" "Restored snapshot ${snap} to ${target}."
-    fi
-  else
-    log_quiet "ERROR: Restore failed (exit ${rc}, snap=${snap_spec}, target=${target}): ${err_msg}"
-    if [[ "${dry_run}" != "true" && "${NOTIFY_ON_ERROR}" == "true" ]]; then
-      notify critical "Restore failed" "${err_msg:-Snapshot ${snap} restore exited with code ${rc}.}"
-    fi
-  fi
-
-  return "${rc}"
 }
 
 cmd_status() {

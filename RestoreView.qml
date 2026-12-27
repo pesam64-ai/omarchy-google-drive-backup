@@ -50,6 +50,7 @@ ColumnLayout {
     property string dryRunError: ""
 
     property bool restoreRunning: false
+    property bool restoreCancelling: false
     property real restorePercent: 0
     property int restoreFilesDone: 0
     property int restoreFilesTotal: 0
@@ -733,7 +734,7 @@ ColumnLayout {
             Text {
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
-                text: "Search results for \"" + root.searchQuery + "\"" + (root.browseTruncated ? " (showing first " + root.browseEntries.length + " of " + root.browseTotalCount + ")" : " (" + root.browseTotalCount + ")")
+                text: "Search results for \"" + root.searchQuery + "\"" + (root.browseTruncated ? " (showing first " + root.browseEntries.length + "+)" : " (" + root.browseTotalCount + ")")
                 color: root.mutedForeground
                 font.family: root.fontFamily
                 font.pixelSize: 10
@@ -933,7 +934,7 @@ ColumnLayout {
             visible: !root.searchActive && root.browseTruncated
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: "Showing first " + root.browseEntries.length + " of " + root.browseTotalCount + " items — use Search to find specific files."
+            text: "Showing first " + root.browseEntries.length + "+ items — use Search to find specific files."
             color: root.warnColor
             font.family: root.fontFamily
             font.pixelSize: 9
@@ -1474,7 +1475,9 @@ ColumnLayout {
                 spacing: 2
                 Text {
                     textFormat: Text.PlainText
-                    text: "Restoring snapshot " + (root.selectedSnapshot ? String(root.selectedSnapshot.shortId || "") : "") + "…"
+                    text: root.restoreCancelling
+                        ? "Cancelling restore…"
+                        : ("Restoring snapshot " + (root.selectedSnapshot ? String(root.selectedSnapshot.shortId || "") : "") + "…")
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: 13
@@ -1548,7 +1551,9 @@ ColumnLayout {
         Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: "You can close this panel; the restore continues in the background."
+            text: root.restoreCancelling
+                ? "Stopping restic and waiting for writes to finish…"
+                : "You can close this panel; the restore continues in the background."
             color: root.mutedForeground
             font.family: root.fontFamily
             font.pixelSize: 10
@@ -1588,16 +1593,18 @@ ColumnLayout {
                 color: "transparent"
                 border.color: root.urgent
                 border.width: 1
+                opacity: root.restoreCancelling ? 0.5 : 1.0
                 Text {
                     anchors.centerIn: parent
                     textFormat: Text.PlainText
-                    text: "Cancel"
+                    text: root.restoreCancelling ? "Cancelling…" : "Cancel"
                     color: root.urgent
                     font.family: root.fontFamily
                     font.pixelSize: 11
                 }
                 MouseArea {
                     anchors.fill: parent
+                    enabled: !root.restoreCancelling
                     cursorShape: Qt.PointingHandCursor
                     onClicked: root.cancelRestore()
                 }

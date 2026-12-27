@@ -73,6 +73,7 @@ Panel {
 
     property bool restoreRunning: false
     property bool restoreCancelled: false
+    property bool restoreCancelling: false
     property real restorePercent: 0
     property int restoreFilesDone: 0
     property int restoreFilesTotal: 0
@@ -167,6 +168,7 @@ Panel {
     }
 
     function statusHeadline() {
+        if (root.restoreCancelling) return "Cancelling restore…";
         if (root.restoreRunning) return "Restoring… (" + Math.round(root.restorePercent * 100) + "%)";
         var s = statusData.state;
         if (s === "running") return "Backup running…";
@@ -329,7 +331,9 @@ Panel {
         if (!root.selectedSnapshot || root.restoreRunning) return;
         root.restoreRunning = true;
         root.restoreCancelled = false;
+        root.restoreCancelling = false;
         root.restoreGotResultLine = false;
+        restoreCancelFallback.stop();
         root.restorePercent = 0;
         root.restoreFilesDone = 0;
         root.restoreFilesTotal = 0;
@@ -344,9 +348,11 @@ Panel {
     }
 
     function cancelRestoreJob() {
-        if (!root.restoreRunning) return;
+        if (!root.restoreRunning || root.restoreCancelling) return;
         root.restoreCancelled = true;
-        restoreProc.running = false;
+        root.restoreCancelling = true;
+        restoreProc.signal(15);
+        restoreCancelFallback.restart();
     }
 
     function handleRestoreJsonLine(line) {
@@ -617,7 +623,9 @@ Panel {
             }
         }
         onExited: function(exitCode) {
+            restoreCancelFallback.stop();
             root.restoreRunning = false;
+            root.restoreCancelling = false;
             if (!root.restoreGotResultLine) {
                 if (root.restoreCancelled) {
                     root.restoreResult = {
@@ -645,6 +653,17 @@ Panel {
             }
             root.restoreCancelled = false;
             root.restoreStep = "done";
+        }
+    }
+
+    Timer {
+        id: restoreCancelFallback
+        interval: 8000
+        repeat: false
+        onTriggered: {
+            if (restoreProc.running) {
+                restoreProc.running = false;
+            }
         }
     }
 
@@ -1113,9 +1132,11 @@ Panel {
                             textFormat: Text.PlainText
                             text: !root.statusData.configured
                                 ? "Run setup"
-                                : (root.restoreRunning
-                                    ? ("Restoring " + Math.round(root.restorePercent * 100) + "%")
-                                    : "Restore…")
+                                : (root.restoreCancelling
+                                    ? "Cancelling…"
+                                    : (root.restoreRunning
+                                        ? ("Restoring " + Math.round(root.restorePercent * 100) + "%")
+                                        : "Restore…"))
                             color: !root.statusData.configured
                                 ? root.warnColor
                                 : (root.restoreRunning ? root.okColor : root.foreground)
@@ -1177,6 +1198,7 @@ Panel {
                 dryRunResult: root.dryRunResult
                 dryRunError: root.dryRunError
                 restoreRunning: root.restoreRunning
+                restoreCancelling: root.restoreCancelling
                 restorePercent: root.restorePercent
                 restoreFilesDone: root.restoreFilesDone
                 restoreFilesTotal: root.restoreFilesTotal
